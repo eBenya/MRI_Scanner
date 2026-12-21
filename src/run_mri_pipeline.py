@@ -47,10 +47,20 @@ CONFIG = load_config()
 FORCE_RESET = "--force" in sys.argv
 args = [a for a in sys.argv[1:] if a != "--force"]
 
-STUDY_DIR = os.path.abspath(args[0] if args else ".")
+
+def resolve_study_dir(cli_args: list[str]) -> str:
+    raw = cli_args[0] if cli_args else os.environ.get("MRI_TARGET", "")
+    cleaned = raw.strip().strip('"').rstrip("\\/")
+    if not cleaned:
+        print("[ERROR] Study directory argument is empty or malformed.", file=sys.stderr)
+        sys.exit(1)
+    return os.path.abspath(cleaned)
+
+
+STUDY_DIR = resolve_study_dir(args)
 
 if not os.path.isdir(STUDY_DIR):
-    print(f"[ERROR] Study directory not found: {STUDY_DIR}")
+    print(f"[ERROR] Study directory not found: {STUDY_DIR}", file=sys.stderr)
     sys.exit(1)
 
 WORKSPACE_DIR = os.path.join(STUDY_DIR, CONFIG["workspace_dir"])
@@ -114,7 +124,9 @@ def main():
         print(f"=== [STEP 1/3] SKIPPING EXTRACTION (Found existing {os.path.basename(META_PATH)}) ===")
     else:
         print(f"=== [STEP 1/3] EXTRACTING DICOM SLICES IN: {STUDY_DIR} ===")
-        extract_script = os.path.join(CONFIG["scripts_dir"], "extract_mri.py")
+        extract_script = os.path.join(SCRIPT_DIR, "extract_mri.py")
+        if not os.path.exists(extract_script):
+            extract_script = os.path.join(CONFIG["scripts_dir"], "extract_mri.py")
         cmd = [CONFIG["python_exe"], extract_script, STUDY_DIR]
         if FORCE_RESET:
             cmd.append("--force")
