@@ -1,0 +1,286 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+from .api import call_llm
+from .config import load_config
+
+
+DEFAULT_CONFIG = {
+    "scripts_dir": "",
+    "python_exe": sys.executable,
+    "workspace_dir": "_agent_workspace",
+    "api_url": "http://localhost:1234/v1/chat/completions",
+    "vision_model": "medgemma-27b-it",
+    "consensus_model": "medgemma-27b-it",
+    "timeout_sec": 3600,
+    "temperature": 0.1,
+    "max_tokens": 2500,
+    "prompts": {},
+}
+
+
+def render_prompt(template_value, **kwargs) -> str:
+    if isinstance(template_value, list):
+        raw_text = "\n".join(str(line) for line in template_value)
+    else:
+        raw_text = str(template_value)
+    return raw_text.format(**kwargs)
+
+
+def resolve_study_dir(cli_args: list[str]) -> str:
+    raw = cli_args[0] if cli_args else os.environ.get("MRI_TARGET", "")
+    cleaned = raw.strip().strip('"').rstrip("\\/")
+    if not cleaned:
+        print(
+            "[ERROR] Study directory argument is empty or malformed.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    return os.path.abspath(cleaned)
+
+
+def run(cli_args: list[str], config: dict, script_dir: str, force_reset: bool) -> None:
+    start_time = time.time()
+    study_dir = resolve_study_dir(cli_args)
+    if not os.path.isdir(study_dir):
+        print(f"[ERROR] Study directory not found: {study_dir}", file=sys.stderr)
+        raise SystemExit(1)
+
+    workspace_dir = os.path.join(study_dir, config["workspace_dir"])
+    renders_dir = os.path.join(workspace_dir, "renders")
+    reports_dir = os.path.join(workspace_dir, "reports")
+    meta_path = os.path.join(workspace_dir, "study_meta.json")
+    raw_findings_path = os.path.join(reports_dir, "raw_findings.txt")
+    final_report_path = os.path.join(reports_dir, "analysis_report.md")
+
+    prompts_config = config.get("prompts", {})
+    required_keys = (
+        "slice_system",
+        "slice_user",
+        "consensus_system",
+        "consensus_user",
+    )
+    for key in required_keys:
+        if key not in prompts_config:
+            print(
+                f"[ERROR] Missing prompt '{key}' in "
+                "mri_config.json -> 'prompts'."
+            )
+            raise SystemExit(1)
+
+    vision_model = config.get("vision_model") or config.get(
+        "model",
+        "medgemma-27b-it",
+    )
+    consensus_model = config.get("consensus_model") or vision_model
+
+    if force_reset and os.path.exists(reports_dir):
+        print("[FORCE] Clearing previous reports directory...")
+        shutil.rmtree(reports_dir)
+    os.makedirs(reports_dir, exist_ok=True)
+
+    if os.path.exists(meta_path) and not force_reset:
+        print(
+            "=== [STEP 1/3] SKIPPING EXTRACTION "
+            f"(Found existing {os.path.basename(meta_path)}) ==="
+        )
+    else:
+        print(
+            f"=== [STEP 1/3] EXTRACTING DICOM SLICES IN: {study_dir} ==="
+        )
+        extract_script = os.path.join(script_dir, "extract_mri.py")
+        if not os.path.exists(extract_script):
+            extract_script = os.path.join(
+                config["scripts_dir"],
+                "extract_mri.py",
+            )
+        command = [config["python_exe"], extract_script, study_dir]
+        if force_reset:
+            command.append("--force")
+        subprocess.run(command, check=True)
+
+    if not os.path.exists(meta_path):
+        print(f"[ERROR] {meta_path} was not created.")
+        raise SystemExit(1)
+
+    with open(meta_path, "r", encoding="utf-8") as meta_file:
+        meta = json.load(meta_file)
+
+    series_map = meta.get("series", {})
+    if not series_map:
+        print("[ERROR] No diagnostic MRI series found in study_meta.json.")
+        raise SystemExit(1)
+
+    context_parts = []
+    if meta.get("body_part"):
+        context_parts.append(f"BodyPartExamined={meta['body_part']}")
+    if meta.get("study_description"):
+        context_parts.append(
+            f"StudyDescription={meta['study_description']}"
+        )
+    if meta.get("parent_folder"):
+        context_parts.append(f"FolderContext={meta['parent_folder']}")
+    study_context = (
+        "VERIFIED DICOM METADATA: " + ", ".join(context_parts) + ". "
+        if context_parts
+        else ""
+    )
+    slice_system_prompt = render_prompt(
+        prompts_config["slice_system"],
+        study_context=study_context,
+    )
+
+    total_slices = sum(
+        len(info["recommended_slices"]) for info in series_map.values()
+    )
+    print(
+        f"\n=== [STEP 2/3] ANALYZING {total_slices} SLICES "
+        f"ACROSS {len(series_map)} SERIES "
+        f"(Model: {vision_model}) ==="
+    )
+
+    raw_blocks = []
+    processed_count = 0
+    for series_name, info in series_map.items():
+        recommended_slices = info.get("recommended_slices", [])
+        total_in_series = info.get("total_slices", "?")
+
+        for slice_filename in recommended_slices:
+            processed_count += 1
+            slice_path = os.path.join(
+                renders_dir,
+                series_name,
+                slice_filename,
+            )
+            if not os.path.exists(slice_path):
+                print(f"[WARN] Missing slice file: {slice_path}, skipping.")
+                continue
+
+            slice_output_path = os.path.join(
+                reports_dir,
+                f"{series_name}_{os.path.splitext(slice_filename)[0]}.txt",
+            )
+            if (
+                os.path.exists(slice_output_path)
+                and os.path.getsize(slice_output_path) > 50
+                and not force_reset
+            ):
+                with open(
+                    slice_output_path,
+                    "r",
+                    encoding="utf-8",
+                ) as slice_file:
+                    cached_report = slice_file.read().strip()
+                if cached_report and not cached_report.startswith("[API ERROR]"):
+                    raw_blocks.append(cached_report)
+                    print(
+                        f"[{processed_count}/{total_slices}] [CACHED] "
+                        f"{series_name} / {slice_filename} -> Loaded from disk"
+                    )
+                    continue
+
+            print(
+                f"[{processed_count}/{total_slices}] "
+                f"Analyzing {series_name} / {slice_filename} ...",
+                flush=True,
+            )
+            start = time.time()
+            user_prompt = render_prompt(
+                prompts_config["slice_user"],
+                study_context=study_context,
+                series_name=series_name,
+                slice_fn=slice_filename,
+                total_in_series=total_in_series,
+            )
+            try:
+                slice_report = call_llm(
+                    config,
+                    vision_model,
+                    slice_system_prompt,
+                    user_prompt,
+                    image_path=slice_path,
+                )
+            except Exception as error:
+                print(
+                    f"[API ERROR] Failed on "
+                    f"{series_name}/{slice_filename}: {error}"
+                )
+                print(
+                    "[INFO] Progress is saved. "
+                    "Fix the issue and re-run the same command to resume."
+                )
+                raise SystemExit(1)
+
+            elapsed = time.time() - start
+            with open(
+                slice_output_path,
+                "w",
+                encoding="utf-8",
+            ) as slice_file:
+                slice_file.write(slice_report + "\n")
+            raw_blocks.append(slice_report)
+            print(
+                f"    -> Done in {elapsed:.1f}s | "
+                f"Saved: {os.path.basename(slice_output_path)}"
+            )
+
+    raw_findings_text = "\n\n".join(raw_blocks)
+    with open(raw_findings_path, "w", encoding="utf-8") as findings_file:
+        findings_file.write(
+            "\n\n"
+            + ("=" * 70 + "\n\n").join(raw_blocks)
+            + "\n"
+        )
+    print(f"\n[SAVED ALL RAW FINDINGS] {raw_findings_path}")
+
+    print(
+        "\n=== [STEP 3/3] SYNTHESIZING FINAL REPORT "
+        f"(Model: {consensus_model}) ==="
+    )
+    consensus_system_prompt = render_prompt(
+        prompts_config["consensus_system"],
+        study_context=study_context,
+    )
+    consensus_user_prompt = render_prompt(
+        prompts_config["consensus_user"],
+        study_context=study_context,
+        raw_findings=raw_findings_text,
+    )
+    try:
+        final_report = call_llm(
+            config,
+            consensus_model,
+            consensus_system_prompt,
+            consensus_user_prompt,
+        )
+    except Exception as error:
+        print(f"[API ERROR] Final consensus failed: {error}")
+        print(
+            "[INFO] All slice reports are cached. "
+            "Re-run the same command to retry final synthesis."
+        )
+        raise SystemExit(1)
+
+    with open(final_report_path, "w", encoding="utf-8") as report_file:
+        report_file.write(final_report + "\n")
+
+    total_minutes = (time.time() - start_time) / 60.0
+    print(
+        f"\n[SUCCESS] Final report saved to: {final_report_path} "
+        f"(Total time: {total_minutes:.1f} min)"
+    )
+
+
+def main(argv: list[str] | None = None, script_dir: str | None = None) -> None:
+    arguments = sys.argv[1:] if argv is None else argv
+    directory = script_dir or os.path.dirname(os.path.abspath(__file__))
+    defaults = DEFAULT_CONFIG.copy()
+    defaults["scripts_dir"] = directory
+    config = load_config(defaults, directory)
+    force_reset = "--force" in arguments
+    filtered_args = [arg for arg in arguments if arg != "--force"]
+    run(filtered_args, config, directory, force_reset)
