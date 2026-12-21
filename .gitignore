@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+pip-wheel-metadata/
+*.egg-info/
+dist/
+build/
+
+# IDE и ОС
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Сгенерированные лаунчеры (создаются install_mri.py при [y])
+src/launch_mri.bat
+src/launch_mri.sh
+src/launch_mri.command
+
+# Локальные конфиги и логи
+*.log
+.env
+.env.*
+
+# Данные МРТ / DICOM и результаты анализа (чтобы случайно не закоммитить пациентские данные)
+*.dcm
+*.dicom
+*.nii
+*.nii.gz
+output/
+results/
+data/
