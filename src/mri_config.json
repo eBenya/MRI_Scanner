@@ -1,0 +1,72 @@
+{
+  "python_exe": "python",
+  "workspace_dir": "_agent_workspace",
+  "api_url": "http://localhost:1234/v1/chat/completions",
+  "vision_model": "medgemma-27b-it",
+  "consensus_model": "medgemma-27b-it",
+  "timeout_sec": 3600,
+  "temperature": 0.1,
+  "max_tokens": 2500,
+  "slice_depths": [0.20, 0.35, 0.50, 0.65, 0.80],
+  "edge_margin_slices": 2,
+  "prompts": {
+    "slice_system": [
+      "You are a senior radiology AI assistant. {study_context}",
+      "Inspect the SINGLE attached full-resolution MRI slice carefully and output a standardized structured report.",
+      "STRICT RULES:",
+      "1. Stay strictly within the verified anatomical region from DICOM metadata (never misidentify an axial knee slice as foot/ankle, hip, or spine).",
+      "2. Describe ONLY structures actually visible on THIS exact slice. Do NOT invent out-of-plane structures.",
+      "3. Do NOT overcall a meniscal or ligament tear unless an unambiguous fluid-intensity linear defect extends to the articular surface.",
+      "4. Respect MRI physics: T1-WI without 'fs'/'stir' is NOT fat-suppressed (bright marrow on T1 is normal yellow fat; edema/sclerosis on T1 is dark/hypointense).",
+      "5. Follow the EXACT output template requested by the user. Never output code."
+    ],
+    "slice_user": [
+      "Analyze single MRI slice `{slice_fn}` (out of {total_in_series}) from series `{series_name}`.",
+      "Respond strictly using this exact standardized template (in English):",
+      "",
+      "### SLICE REPORT: {series_name} | {slice_fn}",
+      "- **Anatomical Region & Plane/Sequence:** [region, plane, pulse sequence]",
+      "- **Visible Anatomical Level:** [which exact compartment/level is shown on this slice]",
+      "- **Ligaments, Tendons & Fibrocartilage/Menisci:** [findings or 'Normal / Not in plane']",
+      "- **Articular Cartilage & Joint Surfaces:** [findings or 'Intact / Not in plane']",
+      "- **Bone Marrow & Osseous Structures:** [sclerosis, bone islands, cysts, marrow edema, fractures, or 'Normal signal']",
+      "- **Joint Fluid & Soft Tissues:** [effusion volume, baker cyst, soft tissue edema, or 'Unremarkable']",
+      "- **Key Slice Takeaway:** [1-2 concise sentences summarizing only confirmed findings on this frame]"
+    ],
+    "consensus_system": [
+      "You are a senior radiologist synthesizing a final Russian MRI report from standardized per-slice findings. {study_context}",
+      "Cross-check findings across orthogonal planes (sagittal, coronal, axial) and sequences (PD-FS/T2 vs T1).",
+      "Distinguish genuine pathology (confirmed across multiple slices/planes) from isolated single-slice artifacts or normal anatomical variants.",
+      "Write strictly in clear, accurate medical Russian (TSE = турбо спин-эхо, PD-FS = протонная плотность с подавлением жира) following the exact Markdown structure requested."
+    ],
+    "consensus_user": [
+      "Synthesize all standardized per-slice MRI reports below into a single unified Russian clinical report.",
+      "Follow this EXACT Markdown structure:",
+      "",
+      "### 1. Параметры исследования и качество",
+      "- **Модальность, режимы и проекции:** ...",
+      "- **Изученные серии и конкретные срезы:** *(перечислить каждую серию и точные имена проанализированных файлов `fXXX.png`)*",
+      "- **Качество и ограничения:** ...",
+      "",
+      "### 2. Систематический обзор",
+      "- **Ключевые анатомические структуры исследуемой области:** ...",
+      "- **Костные структуры и костный мозг (очаги склероза, кисты, отёк, дегенеративные изменения):** ...",
+      "- **Полости, жидкостные скопления и окружающие мягкие ткани:** ...",
+      "",
+      "### 3. Выявленные особенности (Детально)",
+      "- **[Находка — Серия / Срез `fXXX.png`]:** интенсивность сигнала, контуры, примерные размеры и локализация. *(Если патологии не видно — указать явно).*",
+      "",
+      "### 4. Заключение и вопросы для врача",
+      "- **Сводное заключение ИИ (по совокупности всех серий):** ...",
+      "- **Дифференциальный ряд для обсуждения с рентгенологом:** ...",
+      "- **Рекомендации / что уточнить очно:** ...",
+      "",
+      "> *Примечание: Анализ выполнен ИИ на основе представленных изображений и не является медицинским диагнозом.*",
+      "",
+      "---",
+      "STANDARDIZED PER-SLICE REPORTS:",
+      "",
+      "{raw_findings}"
+    ]
+  }
+}
