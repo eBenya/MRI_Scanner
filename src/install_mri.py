@@ -24,6 +24,14 @@ def ask_action(step_title: str, apply_hint: str, clean_hint: str) -> str:
         print("  Пожалуйста, введите y, n или c.")
 
 
+def find_icon(base_dir: str, preferred_names: tuple[str, ...]) -> str | None:
+    for name in preferred_names:
+        candidate = os.path.join(base_dir, name)
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
 # --- 1) УСТАНОВКА / ОЧИСТКА ОКРУЖЕНИЯ ---
 def step_dependencies(python_exe: str):
     action = ask_action(
@@ -106,6 +114,7 @@ def manage_windows_menu(clean: bool, base_dir: str, python_exe: str):
     with open(launcher_bat, "w", encoding="utf-8", newline="") as bf:
         bf.write(bat_content)
 
+    icon_path = find_icon(base_dir, ("mri_icon.ico",)) or python_exe
     menu_title = "Анализировать МРТ (MedGemma)"
     targets = [
         (reg_paths[0], f'"{launcher_bat}" "%1"'),
@@ -114,11 +123,11 @@ def manage_windows_menu(clean: bool, base_dir: str, python_exe: str):
     for reg_path, cmd_str in targets:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
             winreg.SetValueEx(key, "", 0, winreg.REG_SZ, menu_title)
-            winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, python_exe)
+            winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_path)
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_path + r"\command") as cmd_key:
             winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, cmd_str)
 
-    print("  -> Пункт добавлен в контекстное меню Windows.")
+    print(f"  -> Пункт добавлен в контекстное меню Windows (Icon: {icon_path}).")
 
 
 def manage_linux_menu(clean: bool, base_dir: str, python_exe: str):
@@ -129,12 +138,16 @@ def manage_linux_menu(clean: bool, base_dir: str, python_exe: str):
         os.path.expanduser(f"~/.local/share/nemo/scripts/{script_name}"),
         os.path.expanduser(f"~/.local/share/caja/scripts/{script_name}"),
     ]
+    desktop_entry = os.path.expanduser("~/.local/share/applications/medgemma-mri.desktop")
 
     if clean:
         for p in script_paths:
             if os.path.exists(p):
                 os.remove(p)
                 print(f"  -> Удалён скрипт файлового менеджера: {p}")
+        if os.path.exists(desktop_entry):
+            os.remove(desktop_entry)
+            print(f"  -> Удалён .desktop-файл: {desktop_entry}")
         if os.path.exists(launcher_sh):
             os.remove(launcher_sh)
             print(f"  -> Удалён лаунчер: {launcher_sh}")
@@ -164,7 +177,7 @@ def manage_linux_menu(clean: bool, base_dir: str, python_exe: str):
     nautilus_script = (
         "#!/usr/bin/env bash\n"
         "set -u\n"
-        'TARGET="${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS%%$\'\\n\'*}"\n'
+        'TARGET="${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\%\%$\'\\n\'*}"\n'
         '[ -z "$TARGET" ] && TARGET="$PWD"\n'
         f'if command -v x-terminal-emulator >/dev/null 2>&1; then\n'
         f'  exec x-terminal-emulator -e "{launcher_sh}" "$TARGET"\n'
@@ -179,7 +192,25 @@ def manage_linux_menu(clean: bool, base_dir: str, python_exe: str):
     with open(nautilus_link, "w", encoding="utf-8", newline="\n") as nf:
         nf.write(nautilus_script)
     os.chmod(nautilus_link, 0o755)
+
+    icon_src = find_icon(base_dir, ("mri_icon.png", "mri_icon.ico", "mri_icon.icns"))
+    os.makedirs(os.path.dirname(desktop_entry), exist_ok=True)
+    desktop_lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={script_name}",
+        f'Exec="{launcher_sh}" %f',
+        "Terminal=true",
+        "Categories=Utility;MedicalSoftware;",
+    ]
+    if icon_src:
+        desktop_lines.append(f"Icon={icon_src}")
+    with open(desktop_entry, "w", encoding="utf-8", newline="\n") as df:
+        df.write("\n".join(desktop_lines) + "\n")
+
     print(f"  -> Пункт добавлен в Nautilus: {nautilus_link}")
+    if icon_src:
+        print(f"  -> Иконка привязана в {desktop_entry} (Nautilus scripts свои иконки не рисуют).")
 
 
 def manage_macos_menu(clean: bool, base_dir: str, python_exe: str):
@@ -216,130 +247,10 @@ def manage_macos_menu(clean: bool, base_dir: str, python_exe: str):
     os.chmod(launcher_cmd, 0o755)
 
     contents_dir = os.path.join(workflow_dir, "Contents")
-    os.makedirs(contents_dir, exist_ok=True)
+    resources_dir = os.path.join(contents_dir, "Resources")
+    os.makedirs(resources_dir, exist_ok=True)
 
-    info_plist = """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>NSServices</key>
-    <array>
-        <dict>
-            <key>NSMenuItem</key>
-            <dict>
-                <key>default</key>
-                <string>Анализировать МРТ (MedGemma)</string>
-            </dict>
-            <key>NSMessage</key>
-            <string>runWorkflowAsService</string>
-            <key>NSSendFileTypes</key>
-            <array>
-                <string>public.folder</string>
-            </array>
-        </dict>
-    </array>
-</dict>
-</plist>
-"""
-    escaped_launcher = launcher_cmd.replace('"', '\\"')
-    document_wflow = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>AMApplicationBuild</key>
-    <string>521.1</string>
-    <key>AMApplicationVersion</key>
-    <string>2.10</string>
-    <key>actions</key>
-    <array>
-        <dict>
-            <key>action</key>
-            <dict>
-                <key>ActionBundlePath</key>
-                <string>/System/Library/Automator/Run Shell Script.action</string>
-                <key>ActionName</key>
-                <string>Run Shell Script</string>
-                <key>ActionParameters</key>
-                <dict>
-                    <key>COMMAND_STRING</key>
-                    <string>open -a Terminal "{escaped_launcher}" --args "$1"</string>
-                    <key>CheckedForUserDefaultShell</key>
-                    <true/>
-                    <key>inputMethod</key>
-                    <integer>1</integer>
-                    <key>shell</key>
-                    <string>/bin/bash</string>
-                    <key>source</key>
-                    <string></string>
-                </dict>
-            </dict>
-        </dict>
-    </array>
-    <key>workflowMetaData</key>
-    <dict>
-        <key>serviceInputTypeIdentifier</key>
-        <string>com.apple.Automator.fileSystemObject.folder</string>
-        <key>serviceOutputTypeIdentifier</key>
-        <string>com.apple.Automator.nothing</string>
-        <key>workflowTypeIdentifier</key>
-        <string>com.apple.Automator.servicesMenu</string>
-    </dict>
-</dict>
-</plist>
-"""
-    with open(os.path.join(contents_dir, "Info.plist"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(info_plist)
-    with open(os.path.join(contents_dir, "document.wflow"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(document_wflow)
-
-    subprocess.run(
-        ["/System/Library/CoreServices/pbs", "-flush"],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    print(f"  -> Быстрое действие добавлено в Finder: {workflow_dir}")
-
-
-def step_context_menu(base_dir: str, python_exe: str):
-    os_name = platform.system()
-    action = ask_action(
-        f"2) Контекстное меню ПКМ (ОС: {os_name})",
-        "добавить или обновить пункт и лаунчер",
-        "удалить пункт из ОС и лаунчер",
-    )
-    if action == "skip":
-        print("  -> Пропущено.")
-        return
-
-    is_clean = action == "clean"
-    try:
-        if os_name == "Windows":
-            manage_windows_menu(is_clean, base_dir, python_exe)
-        elif os_name == "Darwin":
-            manage_macos_menu(is_clean, base_dir, python_exe)
-        elif os_name == "Linux":
-            manage_linux_menu(is_clean, base_dir, python_exe)
-        else:
-            print(f"  [WARN] ОС {os_name} не поддерживается.")
-    except Exception as e:
-        print(f"  [ERROR] Ошибка при работе с контекстным меню: {e}")
-
-
-def main():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    python_exe = sys.executable
-    print("==========================================================")
-    print("  Настройка анализатора МРТ")
-    print(f"  Папка: {base_dir}")
-    print(f"  ОС: {platform.system()} | Python: {python_exe}")
-    print("==========================================================")
-    step_dependencies(python_exe)
-    step_context_menu(base_dir, python_exe)
-    print("\n==========================================================")
-    print("  Готово.")
-    print("==========================================================")
-
-
-if __name__ == "__main__":
-    main()
+    icon_src = find_icon(base_dir, ("mri_icon.icns", "mri_icon.png", "mri_icon.ico"))
+    icon_bundle_name = ""
+    if icon_src:
+        ext = os.path.splitext(icon_src)[1].lower()
