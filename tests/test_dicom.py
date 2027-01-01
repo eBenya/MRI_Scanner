@@ -1,0 +1,232 @@
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pydicom
+from pydicom.dataset import Dataset, FileDataset
+from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+import pytest
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if not SRC_DIR.exists():
+    SRC_DIR = Path(__file__).resolve().parents[1]
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from mri_scanner import dicom
+
+
+def _make_mr_dicom(
+    filepath: Path,
+    series_uid: str,
+    series_desc: str,
+    instance_num: int,
+    position: tuple[float, float, float],
+    orientation: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+    tr: float | None = 3000.0,
+    te: float | None = 30.0,
+    ti: float | None = None,
+    scanning_seq: str = "SE",
+    scan_options: str = "FS",
+    contrast_agent: str = "",
+    rows: int = 32,
+    cols: int = 32,
+    pixel_val: int = 100,
+) -> Path:
+    file_meta = pydicom.Dataset()
+    file_meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.4"
+    file_meta.MediaStorageSOPInstanceUID = generate_uid()
+    file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+
+    ds = FileDataset(str(filepath), {}, file_meta=file_meta, preamble=b"\0" * 128)
+    ds.Modality = "MR"
+    ds.BodyPartExamined = "KNEE"
+    ds.StudyDescription = "MRI Right Knee"
+    ds.SeriesInstanceUID = series_uid
+    ds.SeriesDescription = series_desc
+    ds.InstanceNumber = instance_num
+    ds.ImagePositionPatient = list(position)
+    ds.ImageOrientationPatient = list(orientation)
+    ds.SliceThickness = 3.0
+    ds.PixelSpacing = [0.5, 0.5]
+    ds.ScanningSequence = scanning_seq
+    if scan_options:
+        ds.ScanOptions = scan_options
+    if tr is not None:
+        ds.RepetitionTime = tr
+    if te is not None:
+        ds.EchoTime = te
+    if ti is not None:
+        ds.InversionTime = ti
+    if contrast_agent:
+        ds.ContrastBolusAgent = contrast_agent
+
+    ds.Rows = rows
+    ds.Columns = cols
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.BitsAllocated = 16
+    ds.BitsStored = 16
+    ds.HighBit = 15
+    ds.PixelRepresentation = 0
+
+    arr = np.full((rows, cols), pixel_val, dtype=np.uint16)
+    arr[8:24, 8:24] = pixel_val + 400
+    ds.PixelData = arr.tobytes()
+
+    ds.save_as(str(filepath), enforce_file_format=True)
+    return filepath
+
+
+# ---------------------------------------------------------------------------
+# 1. Тесты определения плоскости сканирования (ImageOrientationPatient)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "orientation,expected_plane",
+    [
+        ((1.0, 0.0, 0.0, 0.0, 1.0, 0.0), "Axial"),
+        ((0.0, 1.0, 0.0, 0.0, 0.0, -1.0), "Sagittal"),
+        ((1.0, 0.0, 0.0, 0.0, 0.0, -1.0), "Coronal"),
+        # Наклон ~40 градусов от аксиальной плоскости (cos(40°) ≈ 0.766 < 0.85, sin(40°) ≈ 0.643) -> Oblique Axial
+        ((1.0, 0.0, 0.0, 0.0, 0.7660, 0.6428), "Oblique Axial"),
+        # Наклон ~40 градусов от коронарной плоскости -> Oblique Coronal
+        ((1.0, 0.0, 0.0, 0.0, 0.6428, -0.7660), "Oblique Coronal"),
+    ],
+)
+def test_detect_anatomical_plane(orientation, expected_plane):
+    ds = Dataset()
+    ds.ImageOrientationPatient = list(orientation)
+    assert dicom._detect_anatomical_plane(ds) == expected_plane
+
+
+def test_detect_anatomical_plane_missing():
+    ds = Dataset()
+    assert dicom._detect_anatomical_plane(ds) == "Unknown"
+
+
+# ---------------------------------------------------------------------------
+# 2. Тесты парсинга импульсной последовательности (TR / TE / TI / Tags)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "kwargs,desc,expected_seq",
+    [
+        ({"scanning_seq": "SE", "tr": 550, "te": 14, "scan_options": ""}, "t1_se_cor", "T1"),
+        ({"scanning_seq": "SE", "tr": 4200, "te": 95, "scan_options": ""}, "t2_tse_sag", "T2"),
+        ({"scanning_seq": "SE", "tr": 3200, "te": 28, "scan_options": "FS"}, "pd_tse_fs_tra", "PD-FS"),
+        ({"scanning_seq": "IR", "tr": 4000, "te": 45, "ti": 160, "scan_options": ""}, "stir_cor", "STIR"),
+        ({"scanning_seq": "IR", "tr": 8500, "te": 110, "ti": 2500, "scan_options": ""}, "t2_flair_ax", "T2-FLAIR"),
+        ({"scanning_seq": "EP", "tr": 4500, "te": 85, "scan_options": ""}, "dwi_b1000", "DWI"),
+        ({"scanning_seq": "GR", "tr": 600, "te": 22, "scan_options": ""}, "t2_star_gre", "T2* GRE"),
+        ({"scanning_seq": "SE", "tr": 500, "te": 12, "scan_options": "FS", "contrast_agent": "Gadovist"}, "t1_fs_c", "T1-FS+C"),
+        # Фоллбэк по названию серии, если TR/TE отсутствуют
+        ({"scanning_seq": "", "tr": None, "te": None, "scan_options": ""}, "pd_fs_sag_320", "PD-FS"),
+    ],
+)
+def test_detect_pulse_sequence(kwargs, desc, expected_seq):
+    ds = Dataset()
+    if kwargs.get("scanning_seq"):
+        ds.ScanningSequence = kwargs["scanning_seq"]
+    if kwargs.get("scan_options"):
+        ds.ScanOptions = kwargs["scan_options"]
+    if kwargs.get("tr") is not None:
+        ds.RepetitionTime = kwargs["tr"]
+    if kwargs.get("te") is not None:
+        ds.EchoTime = kwargs["te"]
+    if kwargs.get("ti") is not None:
+        ds.InversionTime = kwargs["ti"]
+    if kwargs.get("contrast_agent"):
+        ds.ContrastBolusAgent = kwargs["contrast_agent"]
+
+    assert dicom._detect_pulse_sequence(ds, desc) == expected_seq
+
+
+# ---------------------------------------------------------------------------
+# 3. Тест 3D-сортировки по ImagePositionPatient при сбитом InstanceNumber
+# ---------------------------------------------------------------------------
+
+def test_spatial_sort_overrides_shuffled_instance_number():
+    slices = []
+    for inst, z_coord in [(10, 0.0), (2, 3.0), (7, 6.0)]:
+        ds = Dataset()
+        ds.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        ds.ImagePositionPatient = [0.0, 0.0, z_coord]
+        slices.append((dicom._spatial_sort_key(ds, inst), z_coord))
+
+    slices.sort(key=lambda x: x[0])
+    sorted_z = [item[1] for item in slices]
+    assert sorted_z == [0.0, 3.0, 6.0]
+
+
+# ---------------------------------------------------------------------------
+# 4. Тест генерации триптиха и полного извлечения серии (extract)
+# ---------------------------------------------------------------------------
+
+def test_build_triplet_image_dimensions():
+    frames = [np.full((64, 64), i * 20, dtype=np.uint8) for i in range(10)]
+    img = dicom.build_triplet_image(frames, target_idx=5, step=1, tile_size=512)
+    assert img.size == (1544, 546)
+
+
+def test_extract_filters_scout_and_creates_meta(tmp_path: Path):
+    study_dir = tmp_path / "PatientStudy"
+    scout_dir = study_dir / "SE1_localizer"
+    diag_dir = study_dir / "SE2_pd_fs_sag"
+    scout_dir.mkdir(parents=True)
+    diag_dir.mkdir(parents=True)
+
+    scout_uid = generate_uid()
+    for i in range(3):
+        _make_mr_dicom(
+            scout_dir / f"s_{i}.dcm",
+            series_uid=scout_uid,
+            series_desc="localizer_3plane",
+            instance_num=i + 1,
+            position=(0.0, 0.0, float(i * 5)),
+        )
+
+    diag_uid = generate_uid()
+    sag_orient = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+    for i in range(12):
+        _make_mr_dicom(
+            diag_dir / f"d_{i}.dcm",
+            series_uid=diag_uid,
+            series_desc="pd_tse_fs_sag_320",
+            instance_num=12 - i,
+            position=(float(i * 3.0), 0.0, 0.0),
+            orientation=sag_orient,
+            tr=3100.0,
+            te=29.0,
+            scanning_seq="SE",
+            scan_options="FS",
+            pixel_val=100 + i * 10,
+        )
+
+    cfg = {
+        "workspace_dir": "_agent_workspace",
+        "slice_depths": [0.25, 0.50, 0.75],
+        "edge_margin_slices": 2,
+        "triplet_tile_size": 256,
+    }
+    dicom.extract(str(study_dir), cfg, force_reset=True)
+
+    meta_path = study_dir / "_agent_workspace" / "study_meta.json"
+    assert meta_path.exists()
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["body_part"] == "KNEE"
+    assert "SE1_localizer_localizer_3plane" not in meta["series"]
+
+    series_key = "SE2_pd_fs_sag_pd_tse_fs_sag_320"
+    assert series_key in meta["series"]
+    s_info = meta["series"][series_key]
+    assert s_info["plane"] == "Sagittal"
+    assert s_info["sequence"] == "PD-FS"
+    assert s_info["total_slices"] == 12
+    assert len(s_info["recommended_slices"]) == 3
+
+    for triplet_fn in s_info["recommended_slices"]:
+        assert (study_dir / "_agent_workspace" / "renders" / series_key / triplet_fn).exists()
