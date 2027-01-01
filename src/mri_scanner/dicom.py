@@ -13,7 +13,7 @@ from .config import load_config
 
 DEFAULT_CONFIG = {
     "workspace_dir": "_agent_workspace",
-    "slice_depths": [0.20, 0.35, 0.50, 0.65, 0.80],
+    "slice_depths": [0.15, 0.27, 0.39, 0.50, 0.61, 0.73, 0.85],
     "edge_margin_slices": 2,
     "triplet_tile_size": 512,
 }
@@ -37,6 +37,28 @@ def to_u8(array: np.ndarray, low: float, high: float) -> np.ndarray:
         high = low + 1.0
     scaled = (array.astype(np.float32) - low) / (high - low) * 255.0
     return np.clip(scaled, 0, 255).astype(np.uint8)
+
+
+def _detect_anatomical_plane(dataset: pydicom.Dataset) -> str:
+    """Computes anatomical scan plane (Axial, Sagittal, Coronal) from ImageOrientationPatient normal vector."""
+    orient = getattr(dataset, "ImageOrientationPatient", None)
+    if orient is not None and len(orient) >= 6:
+        try:
+            row_cos = np.array([float(orient[0]), float(orient[1]), float(orient[2])])
+            col_cos = np.array([float(orient[3]), float(orient[4]), float(orient[5])])
+            normal = np.cross(row_cos, col_cos)
+            abs_normal = np.abs(normal)
+            max_idx = int(np.argmax(abs_normal))
+            # LPS coordinate system: X=Left/Right (Sagittal), Y=Anterior/Posterior (Coronal), Z=Superior/Inferior (Axial)
+            plane_map = {0: "Sagittal", 1: "Coronal", 2: "Axial"}
+            primary_plane = plane_map[max_idx]
+            # Check if significantly oblique (dominant cosine < 0.85, i.e. > ~32 deg tilt)
+            if abs_normal[max_idx] < 0.85:
+                return f"Oblique {primary_plane}"
+            return primary_plane
+        except Exception:
+            pass
+    return "Unknown"
 
 
 def _spatial_sort_key(dataset: pydicom.Dataset, fallback_instance: int) -> tuple:
@@ -207,9 +229,12 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
         frames = []
         slice_thickness = None
         pixel_spacing = None
+        detected_plane = "Unknown"
 
         for _, path in items:
             dataset = pydicom.dcmread(path, force=True)
+            if detected_plane == "Unknown":
+                detected_plane = _detect_anatomical_plane(dataset)
             if slice_thickness is None and hasattr(dataset, "SliceThickness"):
                 try:
                     slice_thickness = float(dataset.SliceThickness)
@@ -287,7 +312,7 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
         margin = int(config.get("edge_margin_slices", 2))
         depths = config.get(
             "slice_depths",
-            [0.20, 0.35, 0.50, 0.65, 0.80],
+            [0.15, 0.27, 0.39, 0.50, 0.61, 0.73, 0.85],
         )
         min_index = min(count, margin + 1)
         max_index = max(1, count - margin)
@@ -319,6 +344,7 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
             recommended_triplets.append(triplet_filename)
 
         study_info["series"][series_name] = {
+            "plane": detected_plane,
             "total_slices": count,
             "triplet_step": step,
             "slice_thickness_mm": slice_thickness,
@@ -328,7 +354,7 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
 
         height, width = uint8_list[0].shape
         print(
-            f"[OK] {series_name}: {count} slices ({width}x{height} px, step={step}) "
+            f"[OK] {series_name} [{detected_plane}]: {count} slices ({width}x{height} px, step={step}) "
             f"| triplets ({len(recommended_triplets)}): "
             f"{recommended_triplets}"
         )

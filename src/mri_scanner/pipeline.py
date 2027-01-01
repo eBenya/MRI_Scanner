@@ -233,11 +233,18 @@ def run(
     for series_name, info in series_map.items():
         recommended_slices = info.get("recommended_slices", [])
         total_in_series = info.get("total_slices", "?")
+        plane = info.get("plane", "Unknown")
         thickness = info.get("slice_thickness_mm")
         spacing = info.get("pixel_spacing_mm")
-        geom_note = ""
-        if thickness is not None or spacing is not None:
-            geom_note = f" (SliceThickness={thickness}mm, PixelSpacing={spacing}mm)"
+
+        meta_notes = []
+        if plane and plane != "Unknown":
+            meta_notes.append(f"VerifiedPlane={plane}")
+        if thickness is not None:
+            meta_notes.append(f"SliceThickness={thickness}mm")
+        if spacing is not None:
+            meta_notes.append(f"PixelSpacing={spacing}mm")
+        series_meta_str = f" ({', '.join(meta_notes)})" if meta_notes else ""
 
         for slice_filename in recommended_slices:
             processed_count += 1
@@ -275,14 +282,14 @@ def run(
 
             print(
                 f"[{processed_count}/{total_slices}] "
-                f"Analyzing {series_name} / {slice_filename} ...",
+                f"Analyzing {series_name} [{plane}] / {slice_filename} ...",
                 flush=True,
             )
             start = time.time()
             user_prompt = render_prompt(
                 prompts_config["slice_user"],
                 study_context=study_context,
-                series_name=f"{series_name}{geom_note}",
+                series_name=f"{series_name}{series_meta_str}",
                 slice_fn=slice_filename,
                 total_in_series=total_in_series,
             )
@@ -306,7 +313,7 @@ def run(
                 raise SystemExit(1)
 
             elapsed = time.time() - start
-            header = f"=== SERIES: {series_name} | SLICE: {slice_filename} ==="
+            header = f"=== SERIES: {series_name} | PLANE: {plane} | SLICE: {slice_filename} ==="
             formatted_report = f"{header}\n{slice_report.strip()}"
             with open(
                 slice_output_path,
