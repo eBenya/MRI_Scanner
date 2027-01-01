@@ -3,8 +3,6 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if not SRC_DIR.exists():
     SRC_DIR = Path(__file__).resolve().parents[1]
@@ -14,8 +12,8 @@ if str(SRC_DIR) not in sys.path:
 from mri_scanner import pipeline
 
 
-def _setup_mock_workspace(tmp_path: Path) -> Path:
-    study_dir = tmp_path / "TestStudy"
+def _setup_mock_workspace(tmp_path: Path, parent_name: str = "Сидоров_Пётр_Сергеевич") -> Path:
+    study_dir = tmp_path / parent_name / "TestStudy"
     ws_dir = study_dir / "_agent_workspace"
     renders_dir = ws_dir / "renders" / "SE3_pd_fs_ax"
     reports_dir = ws_dir / "reports"
@@ -27,7 +25,7 @@ def _setup_mock_workspace(tmp_path: Path) -> Path:
 
     meta = {
         "study_folder": "TestStudy",
-        "parent_folder": "PatientFolder",
+        "parent_folder": parent_name,
         "body_part": "KNEE",
         "study_description": "Knee MRI",
         "protocol_names": ["pd_tse_fs_tra"],
@@ -77,12 +75,14 @@ def test_parse_cli_options():
         "оценка ПКС и менисков",
         "--reconsensus",
         "--no-prompt",
+        "--anonymize",
     ]
-    pos, force, recons, no_prompt, focus = pipeline.parse_cli_options(args)
+    pos, force, recons, no_prompt, anonymize, focus = pipeline.parse_cli_options(args)
     assert pos == ["/data/mri"]
     assert force is False
     assert recons is True
     assert no_prompt is True
+    assert anonymize is True
     assert focus == "оценка ПКС и менисков"
 
 
@@ -114,6 +114,7 @@ def test_pipeline_passes_verified_metadata_and_focus(tmp_path: Path):
             force_reset=False,
             reconsensus_only=False,
             no_prompt=True,
+            anonymize=False,
             cli_focus="проверить задний рог медиального мениска",
         )
 
@@ -124,6 +125,7 @@ def test_pipeline_passes_verified_metadata_and_focus(tmp_path: Path):
     assert "VerifiedPlane=Axial" in first_vision["user"]
     assert "VerifiedSequence=PD-FS" in first_vision["user"]
     assert "SliceThickness=3.0mm" in first_vision["user"]
+    assert "FolderContext=Сидоров_Пётр_Сергеевич" in first_vision["sys"]
     assert "Боль по медиальной поверхности" in first_vision["sys"]
     assert "проверить задний рог медиального мениска" in first_vision["sys"]
 
@@ -134,6 +136,38 @@ def test_pipeline_passes_verified_metadata_and_focus(tmp_path: Path):
     final_report = study_dir / "_agent_workspace" / "reports" / "analysis_report.md"
     assert final_report.exists()
     assert "Final Report" in final_report.read_text(encoding="utf-8")
+
+
+def test_pipeline_anonymize_hides_folder_context_from_llm(tmp_path: Path):
+    study_dir = _setup_mock_workspace(tmp_path, parent_name="Сидоров_Пётр_Сергеевич")
+    meta_file = study_dir / "_agent_workspace" / "study_meta.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta["anonymized"] = True
+    meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+    cfg = _base_config()
+    prompts_sent = []
+
+    def fake_call_llm(config, model, sys_prompt, user_prompt, image_path=None):
+        prompts_sent.append(sys_prompt + "\n" + user_prompt)
+        return "Anonymized response."
+
+    with patch("mri_scanner.pipeline.call_llm", side_effect=fake_call_llm):
+        pipeline.run(
+            cli_args=[str(study_dir)],
+            config=cfg,
+            script_dir=str(SRC_DIR),
+            force_reset=False,
+            reconsensus_only=False,
+            no_prompt=True,
+            anonymize=True,
+            cli_focus="",
+        )
+
+    assert len(prompts_sent) == 3
+    for prompt_text in prompts_sent:
+        assert "Сидоров" not in prompt_text
+        assert "FolderContext" not in prompt_text
 
 
 def test_pipeline_reconsensus_uses_cached_slices(tmp_path: Path):
@@ -166,6 +200,7 @@ def test_pipeline_reconsensus_uses_cached_slices(tmp_path: Path):
             force_reset=False,
             reconsensus_only=True,
             no_prompt=True,
+            anonymize=False,
             cli_focus="",
         )
 

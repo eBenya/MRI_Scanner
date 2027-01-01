@@ -13,7 +13,7 @@
 * `mri_config.json` — конфигурация API, модели, глубин срезов (`slice_depths`) и системных промптов.
 * `MRI_Scaner_Colab_Ollama.ipynb` — Jupyter-ноутбук для запуска пайплайна в Google Colab через Ollama.
 * `mri_scanner/` — внутренние пакетные модули:
-  * `dicom.py` — чтение DICOM, 3D-сортировка, определение плоскости из `ImageOrientationPatient` и импульсной последовательности по физическим тегам, рендер PNG/триптихов.
+  * `dicom.py` — чтение DICOM, анонимизация PHI, 3D-сортировка, определение плоскости (`ImageOrientationPatient`) и импульсной последовательности (`TR/TE/TI`), рендер PNG/триптихов.
   * `pipeline.py` — оркестрация Map-Reduce анализа, кэширование, обработка CLI-флагов и клинического фокуса.
   * `ask.py` — логика точечных запросов по одиночным срезам и триптихам.
   * `api.py` — HTTP-клиент для OpenAI-совместимого `/v1/chat/completions` API.
@@ -33,6 +33,7 @@ python src/run_mri_pipeline.py "path/to/study/folder"
 | Флаг | Назначение |
 | :--- | :--- |
 | `--focus "текст"` | Задать уточняющую клиническую задачу для модели без интерактивного запроса. |
+| `--anonymize` | Очистить персональные данные пациента (PHI) из DICOM-тегов и не передавать ФИО из имени папки (`FolderContext`) в LLM. |
 | `--no-prompt` | Пропустить интерактивный запрос клинической задачи в консоли (для фоновых запусков). |
 | `--reconsensus` | Удалить только `analysis_report.md` и пересобрать итоговый отчёт из кэшированных ответов по срезам. |
 | `--force` | Очистить старые отчёты, заново извлечь DICOM и перегенерировать все триптихи с нуля. |
@@ -40,7 +41,7 @@ python src/run_mri_pipeline.py "path/to/study/folder"
 ### Выходные файлы (`_agent_workspace/`)
 ```text
 _agent_workspace/
-├── study_meta.json          # Метаданные исследования, плоскости, последовательности, геометрия и список триптихов
+├── study_meta.json          # Метаданные исследования, плоскости, последовательности, размеры и список триптихов
 ├── renders/
 │   ├── grid_<серия>.png     # Обзорный контакт-лист всех кадров серии
 │   └── <серия>/
@@ -55,12 +56,16 @@ _agent_workspace/
 ### Отдельные утилиты
 * **Только извлечение DICOM и рендер триптихов:**
   ```bash
-  python src/extract_mri.py "path/to/study/folder" [--force]
+  python src/extract_mri.py "path/to/study/folder" [--force] [--anonymize]
   ```
 * **Ручной запрос по конкретному кадру или триптиху:**
   ```bash
   python src/ask_medgemma.py "Оцени целостность связки" triplet_f018.png
   python src/ask_medgemma.py "@prompt.txt" "path/to/renders/series/triplet_f018.png"
+  ```
+* **Запуск всех тестов из корня репозитория:**
+  ```bash
+  python run_tests.py
   ```
 
 ---
@@ -74,6 +79,7 @@ _agent_workspace/
 | `scripts_dir` | `""` | Запасной путь поиска `extract_mri.py`. |
 | `python_exe` | `"python"` | Путь к интерпретатору Python для запуска подпроцессов. |
 | `workspace_dir` | `"_agent_workspace"` | Имя служебной папки внутри директории исследования. |
+| `anonymize` | `false` | Постоянный режим анонимизации персональных данных (эквивалент флага `--anonymize`). |
 | `api_url` | `"http://localhost:1234/v1/chat/completions"` | Эндпоинт локального OpenAI-совместимого сервера. |
 | `vision_model` | `"medgemma-27b-it"` | Модель для анализа триптихов (Этап 1). |
 | `consensus_model` | `"medgemma-27b-it"` | Модель для финального синтеза отчёта (Этап 2). |
@@ -89,8 +95,8 @@ _agent_workspace/
 
 | Плейсхолдер | Доступен в | Значение |
 | :--- | :--- | :--- |
-| `{study_context}` | Все промпты | Проверенные DICOM-теги (`BodyPartExamined`, `StudyDescription`, `FolderContext`) и `CLINICAL_FOCUS`. |
-| `{series_name}` | `slice_user` | Имя серии + вычисленная плоскость (`VerifiedPlane`), последовательность (`VerifiedSequence`), `TR/TE` и размеры (`SliceThickness`, `PixelSpacing`). |
+| `{study_context}` | Все промпты | Проверенные DICOM-теги (`BodyPartExamined`, `StudyDescription`, `FolderContext` если не активен `--anonymize`) и `CLINICAL_FOCUS`. |
+| `{series_name}` | `slice_user` | Имя серии + вычисленная плоскость (`VerifiedPlane`), последовательность (`VerifiedSequence`) и размеры (`SliceThickness`, `PixelSpacing`). |
 | `{slice_fn}` | `slice_user` | Имя файла текущего триптиха (например, `triplet_f018.png`). |
 | `{total_in_series}` | `slice_user` | Общее число срезов в серии. |
 | `{raw_findings}` | `consensus_user` | Объединённый текст всех покадровых отчётов. |

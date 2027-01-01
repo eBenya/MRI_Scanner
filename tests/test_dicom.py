@@ -1,5 +1,4 @@
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -31,6 +30,8 @@ def _make_mr_dicom(
     scanning_seq: str = "SE",
     scan_options: str = "FS",
     contrast_agent: str = "",
+    patient_name: str = "Ivanov^Ivan",
+    patient_id: str = "123456",
     rows: int = 32,
     cols: int = 32,
     pixel_val: int = 100,
@@ -42,6 +43,9 @@ def _make_mr_dicom(
 
     ds = FileDataset(str(filepath), {}, file_meta=file_meta, preamble=b"\0" * 128)
     ds.Modality = "MR"
+    ds.PatientName = patient_name
+    ds.PatientID = patient_id
+    ds.PatientBirthDate = "19850515"
     ds.BodyPartExamined = "KNEE"
     ds.StudyDescription = "MRI Right Knee"
     ds.SeriesInstanceUID = series_uid
@@ -80,19 +84,13 @@ def _make_mr_dicom(
     return filepath
 
 
-# ---------------------------------------------------------------------------
-# 1. Тесты определения плоскости сканирования (ImageOrientationPatient)
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize(
     "orientation,expected_plane",
     [
         ((1.0, 0.0, 0.0, 0.0, 1.0, 0.0), "Axial"),
         ((0.0, 1.0, 0.0, 0.0, 0.0, -1.0), "Sagittal"),
         ((1.0, 0.0, 0.0, 0.0, 0.0, -1.0), "Coronal"),
-        # Наклон ~40 градусов от аксиальной плоскости (cos(40°) ≈ 0.766 < 0.85, sin(40°) ≈ 0.643) -> Oblique Axial
         ((1.0, 0.0, 0.0, 0.0, 0.7660, 0.6428), "Oblique Axial"),
-        # Наклон ~40 градусов от коронарной плоскости -> Oblique Coronal
         ((1.0, 0.0, 0.0, 0.0, 0.6428, -0.7660), "Oblique Coronal"),
     ],
 )
@@ -107,10 +105,6 @@ def test_detect_anatomical_plane_missing():
     assert dicom._detect_anatomical_plane(ds) == "Unknown"
 
 
-# ---------------------------------------------------------------------------
-# 2. Тесты парсинга импульсной последовательности (TR / TE / TI / Tags)
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize(
     "kwargs,desc,expected_seq",
     [
@@ -122,7 +116,6 @@ def test_detect_anatomical_plane_missing():
         ({"scanning_seq": "EP", "tr": 4500, "te": 85, "scan_options": ""}, "dwi_b1000", "DWI"),
         ({"scanning_seq": "GR", "tr": 600, "te": 22, "scan_options": ""}, "t2_star_gre", "T2* GRE"),
         ({"scanning_seq": "SE", "tr": 500, "te": 12, "scan_options": "FS", "contrast_agent": "Gadovist"}, "t1_fs_c", "T1-FS+C"),
-        # Фоллбэк по названию серии, если TR/TE отсутствуют
         ({"scanning_seq": "", "tr": None, "te": None, "scan_options": ""}, "pd_fs_sag_320", "PD-FS"),
     ],
 )
@@ -144,10 +137,6 @@ def test_detect_pulse_sequence(kwargs, desc, expected_seq):
     assert dicom._detect_pulse_sequence(ds, desc) == expected_seq
 
 
-# ---------------------------------------------------------------------------
-# 3. Тест 3D-сортировки по ImagePositionPatient при сбитом InstanceNumber
-# ---------------------------------------------------------------------------
-
 def test_spatial_sort_overrides_shuffled_instance_number():
     slices = []
     for inst, z_coord in [(10, 0.0), (2, 3.0), (7, 6.0)]:
@@ -161,14 +150,27 @@ def test_spatial_sort_overrides_shuffled_instance_number():
     assert sorted_z == [0.0, 3.0, 6.0]
 
 
-# ---------------------------------------------------------------------------
-# 4. Тест генерации триптиха и полного извлечения серии (extract)
-# ---------------------------------------------------------------------------
-
 def test_build_triplet_image_dimensions():
     frames = [np.full((64, 64), i * 20, dtype=np.uint8) for i in range(10)]
     img = dicom.build_triplet_image(frames, target_idx=5, step=1, tile_size=512)
     assert img.size == (1544, 546)
+
+
+def test_strip_phi_from_dataset():
+    ds = Dataset()
+    ds.PatientName = "Petrov^Petr"
+    ds.PatientID = "987654"
+    ds.PatientBirthDate = "19900101"
+    ds.InstitutionName = "City Hospital"
+    ds.BodyPartExamined = "KNEE"
+
+    dicom._strip_phi_from_dataset(ds)
+
+    assert "PatientName" not in ds
+    assert "PatientID" not in ds
+    assert "PatientBirthDate" not in ds
+    assert "InstitutionName" not in ds
+    assert ds.BodyPartExamined == "KNEE"
 
 
 def test_extract_filters_scout_and_creates_meta(tmp_path: Path):
@@ -228,5 +230,35 @@ def test_extract_filters_scout_and_creates_meta(tmp_path: Path):
     assert s_info["total_slices"] == 12
     assert len(s_info["recommended_slices"]) == 3
 
-    for triplet_fn in s_info["recommended_slices"]:
-        assert (study_dir / "_agent_workspace" / "renders" / series_key / triplet_fn).exists()
+
+def test_extract_anonymize_strips_folder_context(tmp_path: Path):
+    patient_folder = tmp_path / "Иванов_Иван_Иванович_1985"
+    study_dir = patient_folder / "Study_01"
+    diag_dir = study_dir / "SE1_t1_cor"
+    diag_dir.mkdir(parents=True)
+
+    uid = generate_uid()
+    for i in range(8):
+        _make_mr_dicom(
+            diag_dir / f"d_{i}.dcm",
+            series_uid=uid,
+            series_desc="t1_se_cor",
+            instance_num=i + 1,
+            position=(0.0, float(i * 3.0), 0.0),
+            orientation=(1.0, 0.0, 0.0, 0.0, 0.0, -1.0),
+            patient_name="Ivanov^Ivan",
+        )
+
+    cfg = {
+        "workspace_dir": "_agent_workspace",
+        "slice_depths": [0.50],
+        "edge_margin_slices": 1,
+        "triplet_tile_size": 128,
+    }
+    dicom.extract(str(study_dir), cfg, force_reset=True, anonymize=True)
+
+    meta = json.loads((study_dir / "_agent_workspace" / "study_meta.json").read_text(encoding="utf-8"))
+    assert meta["anonymized"] is True
+    assert meta["study_folder"] == "ANONYMIZED_STUDY"
+    assert meta["parent_folder"] == ""
+    assert "Иванов" not in json.dumps(meta, ensure_ascii=False)

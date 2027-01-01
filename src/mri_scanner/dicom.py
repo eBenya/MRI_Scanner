@@ -16,7 +16,26 @@ DEFAULT_CONFIG = {
     "slice_depths": [0.15, 0.27, 0.39, 0.50, 0.61, 0.73, 0.85],
     "edge_margin_slices": 2,
     "triplet_tile_size": 512,
+    "anonymize": False,
 }
+
+PHI_TAGS = (
+    "PatientName",
+    "PatientID",
+    "IssuerOfPatientID",
+    "PatientBirthDate",
+    "PatientBirthTime",
+    "PatientAddress",
+    "PatientTelephoneNumbers",
+    "OtherPatientIDs",
+    "OtherPatientNames",
+    "ReferringPhysicianName",
+    "PerformingPhysicianName",
+    "OperatorsName",
+    "InstitutionName",
+    "InstitutionAddress",
+    "AccessionNumber",
+)
 
 
 def get_font(size: int = 24):
@@ -39,6 +58,16 @@ def to_u8(array: np.ndarray, low: float, high: float) -> np.ndarray:
     return np.clip(scaled, 0, 255).astype(np.uint8)
 
 
+def _strip_phi_from_dataset(dataset: pydicom.Dataset) -> None:
+    """Removes patient and institution identifying tags from an in-memory DICOM dataset."""
+    for tag_name in PHI_TAGS:
+        if hasattr(dataset, tag_name):
+            try:
+                delattr(dataset, tag_name)
+            except Exception:
+                setattr(dataset, tag_name, "")
+
+
 def _detect_anatomical_plane(dataset: pydicom.Dataset) -> str:
     """Computes anatomical scan plane (Axial, Sagittal, Coronal) from ImageOrientationPatient normal vector."""
     orient = getattr(dataset, "ImageOrientationPatient", None)
@@ -49,7 +78,6 @@ def _detect_anatomical_plane(dataset: pydicom.Dataset) -> str:
             normal = np.cross(row_cos, col_cos)
             abs_normal = np.abs(normal)
             max_idx = int(np.argmax(abs_normal))
-            # LPS coordinate system: X=Left/Right (Sagittal), Y=Anterior/Posterior (Coronal), Z=Superior/Inferior (Axial)
             plane_map = {0: "Sagittal", 1: "Coronal", 2: "Axial"}
             primary_plane = plane_map[max_idx]
             if abs_normal[max_idx] < 0.85:
@@ -60,138 +88,103 @@ def _detect_anatomical_plane(dataset: pydicom.Dataset) -> str:
     return "Unknown"
 
 
-def _to_upper_tokens(value) -> set[str]:
-    if value is None:
-        return set()
-    if isinstance(value, (list, tuple, pydicom.multival.MultiValue)):
-        return {str(v).strip().upper() for v in value if str(v).strip()}
-    raw = str(value).strip().upper()
-    if not raw:
-        return set()
-    for sep in ("\\", "/", ",", ";", " "):
-        raw = raw.replace(sep, "|")
-    return {tok for tok in raw.split("|") if tok}
-
-
 def _detect_pulse_sequence(dataset: pydicom.Dataset, series_description: str = "") -> str:
-    """Detects MRI pulse sequence weighting (T1, T2, PD-FS, STIR, FLAIR, DWI, etc.) from DICOM physics tags + description."""
-    scanning_seq = _to_upper_tokens(getattr(dataset, "ScanningSequence", None))
-    seq_variant = _to_upper_tokens(getattr(dataset, "SequenceVariant", None))
-    scan_options = _to_upper_tokens(getattr(dataset, "ScanOptions", None))
-    image_type = _to_upper_tokens(getattr(dataset, "ImageType", None))
-
-    desc_upper = f"{series_description} {getattr(dataset, 'ProtocolName', '')}".upper()
-
-    tr = None
-    te = None
-    ti = None
-    try:
-        if hasattr(dataset, "RepetitionTime") and dataset.RepetitionTime is not None:
-            tr = float(dataset.RepetitionTime)
-    except Exception:
-        pass
-    try:
-        if hasattr(dataset, "EchoTime") and dataset.EchoTime is not None:
-            te = float(dataset.EchoTime)
-    except Exception:
-        pass
-    try:
-        if hasattr(dataset, "InversionTime") and dataset.InversionTime is not None:
-            ti = float(dataset.InversionTime)
-    except Exception:
-        pass
-
-    # 1. Diffusion (DWI / ADC)
-    if (
-        "EP" in scanning_seq
-        or "DIFFUSION" in image_type
-        or "ADC" in desc_upper
-        or "DWI" in desc_upper
-        or "DIFF" in desc_upper
-    ):
-        if "ADC" in desc_upper or "ADC" in image_type:
-            return "ADC (Diffusion)"
-        return "DWI"
-
-    # 2. Inversion Recovery (STIR / FLAIR / T1-IR)
-    if "IR" in scanning_seq or ti is not None:
-        if "FLAIR" in desc_upper or (ti is not None and ti >= 1500.0):
-            return "T2-FLAIR"
-        if "STIR" in desc_upper or (ti is not None and 100.0 <= ti <= 250.0):
-            return "STIR"
-        if ti is not None and 250.0 < ti < 1500.0:
-            return "T1-IR"
-
-    # 3. Fat suppression check (physics tags + description)
-    has_fs = (
-        "FS" in scan_options
-        or "FAT" in scan_options
-        or "SPAIR" in desc_upper
-        or "FATSAT" in desc_upper
-        or "FAT_SAT" in desc_upper
-        or "_FS" in desc_upper
-        or " FS" in desc_upper
-        or "SPIR" in desc_upper
-    )
-    if "NO_FS" in desc_upper or "NONFS" in desc_upper:
-        has_fs = False
-
-    # 4. Contrast enhancement check
-    has_contrast = (
-        getattr(dataset, "ContrastBolusAgent", None) not in (None, "")
-        or "+C" in desc_upper
-        or "_C+" in desc_upper
-        or "GD" in desc_upper
-        or "CONTRAST" in desc_upper
-    )
-
-    # 5. Gradient Echo (GRE / T2* / SWI / TOF)
-    if "GR" in scanning_seq and "SE" not in scanning_seq:
-        if "SWI" in desc_upper:
-            return "SWI"
-        if "TOF" in desc_upper or "ANGIO" in desc_upper:
-            return "TOF-MRA"
-        if te is not None and te >= 15.0:
-            base = "T2* GRE"
-        else:
-            base = "T1 GRE"
-        if has_fs:
-            base += "-FS"
-        if has_contrast:
-            base += "+C"
-        return base
-
-    # 6. Spin Echo / Fast Spin Echo (SE / TSE / FSE) TR & TE physics classification
-    base_weighting = ""
-    if tr is not None and te is not None:
-        if tr < 1000.0 and te < 35.0:
-            base_weighting = "T1"
-        elif tr >= 1500.0 and te >= 65.0:
-            base_weighting = "T2"
-        elif tr >= 1500.0 and te < 65.0:
-            base_weighting = "PD"
-        elif tr < 1000.0 and te >= 35.0:
-            base_weighting = "T2*"
+    """Determines MRI pulse sequence / weighting (T1, T2, PD-FS, STIR, FLAIR, DWI, GRE) from DICOM tags & timings."""
+    raw_seq = getattr(dataset, "ScanningSequence", "")
+    if isinstance(raw_seq, (list, tuple, pydicom.multival.MultiValue)):
+        seq_tokens = {str(x).strip().upper() for x in raw_seq}
     else:
-        # Fallback to series description tokens when TR/TE are stripped
-        if "PD" in desc_upper:
-            base_weighting = "PD"
-        elif "T2" in desc_upper:
-            base_weighting = "T2"
-        elif "T1" in desc_upper:
-            base_weighting = "T1"
+        seq_tokens = {str(raw_seq).strip().upper()} if raw_seq else set()
 
-    if not base_weighting:
-        if "SE" in scanning_seq:
-            base_weighting = "SE-MRI"
+    raw_var = getattr(dataset, "SequenceVariant", "")
+    if isinstance(raw_var, (list, tuple, pydicom.multival.MultiValue)):
+        var_tokens = {str(x).strip().upper() for x in raw_var}
+    else:
+        var_tokens = {str(raw_var).strip().upper()} if raw_var else set()
+
+    raw_opts = getattr(dataset, "ScanOptions", "")
+    if isinstance(raw_opts, (list, tuple, pydicom.multival.MultiValue)):
+        opt_tokens = {str(x).strip().upper() for x in raw_opts}
+    else:
+        opt_tokens = {str(raw_opts).strip().upper()} if raw_opts else set()
+
+    raw_img_type = getattr(dataset, "ImageType", [])
+    img_type_str = " ".join(str(x).upper() for x in raw_img_type) if raw_img_type else ""
+
+    desc_lower = f"{series_description} {getattr(dataset, 'ProtocolName', '')}".lower()
+
+    def _get_float(tag_name: str) -> float | None:
+        val = getattr(dataset, tag_name, None)
+        if val is None or val == "":
+            return None
+        try:
+            if isinstance(val, (list, tuple, pydicom.multival.MultiValue)):
+                return float(val[0])
+            return float(val)
+        except Exception:
+            return None
+
+    tr = _get_float("RepetitionTime")
+    te = _get_float("EchoTime")
+    ti = _get_float("InversionTime")
+
+    has_fs = (
+        any(tok in opt_tokens for tok in ("FS", "FAT", "FATSAT", "SPAIR", "SPIR"))
+        or any(k in desc_lower for k in ("_fs", "fs_", "fatsat", "fat_sat", "spair", "spir"))
+    )
+    contrast = str(getattr(dataset, "ContrastBolusAgent", "")).strip()
+    has_contrast = bool(contrast) or any(
+        k in desc_lower for k in ("+c", "_c_", "gad", "contrast", "kontrast")
+    )
+
+    base_seq = None
+
+    if "EP" in seq_tokens or any(k in desc_lower for k in ("dwi", "diff", "adc", "trace")):
+        base_seq = "ADC" if "adc" in desc_lower or "ADC" in img_type_str else "DWI"
+    elif "IR" in seq_tokens or ti is not None or any(k in desc_lower for k in ("stir", "flair")):
+        if "stir" in desc_lower or (ti is not None and 80.0 <= ti <= 260.0):
+            base_seq = "STIR"
+            has_fs = False
+        elif "flair" in desc_lower or (ti is not None and ti >= 1500.0):
+            base_seq = "T2-FLAIR" if (te is None or te >= 60.0) else "T1-FLAIR"
         else:
-            return "Unknown"
+            base_seq = "T1-IR"
+    elif "GR" in seq_tokens or any(k in desc_lower for k in ("gre", "ffe", "flash", "vibe", "swi", "tof")):
+        if "swi" in desc_lower:
+            base_seq = "SWI"
+        elif "tof" in desc_lower:
+            base_seq = "TOF-MRA"
+        elif te is not None and te >= 15.0:
+            base_seq = "T2* GRE"
+        else:
+            base_seq = "T1 GRE"
+    elif "SE" in seq_tokens or (tr is not None and te is not None):
+        if tr is not None and te is not None:
+            if tr < 1000.0 and te < 40.0:
+                base_seq = "T1"
+            elif tr >= 2000.0 and te >= 65.0:
+                base_seq = "T2"
+            elif tr >= 1500.0 and te < 55.0:
+                base_seq = "PD"
+            else:
+                base_seq = "T2" if te >= 60.0 else "T1"
 
-    result = base_weighting
-    if has_fs:
-        result += "-FS"
-    if has_contrast:
-        result += "+C"
+    if base_seq is None:
+        if "pd" in desc_lower:
+            base_seq = "PD"
+        elif "t2" in desc_lower:
+            base_seq = "T2"
+        elif "t1" in desc_lower:
+            base_seq = "T1"
+        else:
+            base_seq = "Unknown"
+
+    result = base_seq
+    if has_fs and base_seq not in ("Unknown", "STIR", "DWI", "ADC", "SWI", "TOF-MRA") and not result.endswith("-FS"):
+        result = f"{result}-FS"
+    if has_contrast and base_seq not in ("Unknown", "DWI", "ADC") and not result.endswith("+C"):
+        result = f"{result}+C"
+
     return result
 
 
@@ -266,7 +259,8 @@ def build_triplet_image(
     return canvas
 
 
-def extract(study_dir: str, config: dict, force_reset: bool) -> None:
+def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = False) -> None:
+    is_anonymized = bool(anonymize or config.get("anonymize", False))
     workspace_dir = os.path.join(study_dir, config["workspace_dir"])
     output_dir = os.path.join(workspace_dir, "renders")
     reports_dir = os.path.join(workspace_dir, "reports")
@@ -277,10 +271,14 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
     os.makedirs(reports_dir, exist_ok=True)
     os.makedirs(output_dir, exist_ok=True)
 
+    if is_anonymized:
+        print("[ANONYMIZE] PHI scrubbing enabled: folder names and patient DICOM tags stripped.")
+
     series_items = defaultdict(list)
     study_info = {
-        "study_folder": os.path.basename(study_dir),
-        "parent_folder": os.path.basename(os.path.dirname(study_dir)),
+        "anonymized": is_anonymized,
+        "study_folder": "ANONYMIZED_STUDY" if is_anonymized else os.path.basename(study_dir),
+        "parent_folder": "" if is_anonymized else os.path.basename(os.path.dirname(study_dir)),
         "body_part": "",
         "study_description": "",
         "protocol_names": [],
@@ -313,6 +311,9 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
                     or not hasattr(dataset, "pixel_array")
                 ):
                     continue
+
+                if is_anonymized:
+                    _strip_phi_from_dataset(dataset)
 
                 if not study_info["body_part"]:
                     body_part = str(
@@ -363,27 +364,19 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
         frames = []
         slice_thickness = None
         pixel_spacing = None
+        tr_ms = None
+        te_ms = None
         detected_plane = "Unknown"
         detected_sequence = "Unknown"
-        tr_val = None
-        te_val = None
 
         for _, path in items:
             dataset = pydicom.dcmread(path, force=True)
+            if is_anonymized:
+                _strip_phi_from_dataset(dataset)
             if detected_plane == "Unknown":
                 detected_plane = _detect_anatomical_plane(dataset)
             if detected_sequence == "Unknown":
                 detected_sequence = _detect_pulse_sequence(dataset, description)
-            if tr_val is None and hasattr(dataset, "RepetitionTime"):
-                try:
-                    tr_val = round(float(dataset.RepetitionTime), 1)
-                except Exception:
-                    pass
-            if te_val is None and hasattr(dataset, "EchoTime"):
-                try:
-                    te_val = round(float(dataset.EchoTime), 1)
-                except Exception:
-                    pass
             if slice_thickness is None and hasattr(dataset, "SliceThickness"):
                 try:
                     slice_thickness = float(dataset.SliceThickness)
@@ -392,6 +385,16 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
             if pixel_spacing is None and hasattr(dataset, "PixelSpacing"):
                 try:
                     pixel_spacing = [round(float(v), 3) for v in dataset.PixelSpacing[:2]]
+                except Exception:
+                    pass
+            if tr_ms is None and hasattr(dataset, "RepetitionTime"):
+                try:
+                    tr_ms = round(float(dataset.RepetitionTime), 1)
+                except Exception:
+                    pass
+            if te_ms is None and hasattr(dataset, "EchoTime"):
+                try:
+                    te_ms = round(float(dataset.EchoTime), 1)
                 except Exception:
                     pass
 
@@ -495,8 +498,8 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
         study_info["series"][series_name] = {
             "plane": detected_plane,
             "sequence": detected_sequence,
-            "tr_ms": tr_val,
-            "te_ms": te_val,
+            "tr_ms": tr_ms,
+            "te_ms": te_ms,
             "total_slices": count,
             "triplet_step": step,
             "slice_thickness_mm": slice_thickness,
@@ -506,7 +509,8 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
 
         height, width = uint8_list[0].shape
         print(
-            f"[OK] {series_name} [{detected_plane} | {detected_sequence}]: {count} slices ({width}x{height} px, step={step}) "
+            f"[OK] {series_name} [{detected_plane} | {detected_sequence}]: "
+            f"{count} slices ({width}x{height} px, step={step}) "
             f"| triplets ({len(recommended_triplets)}): "
             f"{recommended_triplets}"
         )
@@ -521,6 +525,7 @@ def main(argv: list[str] | None = None, script_dir: str | None = None) -> None:
     directory = script_dir or os.path.dirname(os.path.abspath(__file__))
     config = load_config(DEFAULT_CONFIG, directory)
     force_reset = "--force" in arguments
-    filtered_args = [arg for arg in arguments if arg != "--force"]
+    anonymize = "--anonymize" in arguments
+    filtered_args = [arg for arg in arguments if arg not in ("--force", "--anonymize")]
     study_dir = os.path.abspath(filtered_args[0] if filtered_args else ".")
-    extract(study_dir, config, force_reset)
+    extract(study_dir, config, force_reset, anonymize=anonymize)

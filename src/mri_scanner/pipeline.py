@@ -19,6 +19,7 @@ DEFAULT_CONFIG = {
     "timeout_sec": 3600,
     "temperature": 0.1,
     "max_tokens": 2500,
+    "anonymize": False,
     "prompts": {},
 }
 
@@ -31,11 +32,12 @@ def render_prompt(template_value, **kwargs) -> str:
     return raw_text.format(**kwargs)
 
 
-def parse_cli_options(argv: list[str]) -> tuple[list[str], bool, bool, bool, str]:
+def parse_cli_options(argv: list[str]) -> tuple[list[str], bool, bool, bool, bool, str]:
     positional = []
     force_reset = False
     reconsensus_only = False
     no_prompt = False
+    anonymize = False
     focus_note = ""
 
     i = 0
@@ -47,6 +49,8 @@ def parse_cli_options(argv: list[str]) -> tuple[list[str], bool, bool, bool, str
             reconsensus_only = True
         elif arg == "--no-prompt":
             no_prompt = True
+        elif arg == "--anonymize":
+            anonymize = True
         elif arg == "--focus" and i + 1 < len(argv):
             focus_note = argv[i + 1].strip()
             i += 1
@@ -56,7 +60,7 @@ def parse_cli_options(argv: list[str]) -> tuple[list[str], bool, bool, bool, str
             positional.append(arg)
         i += 1
 
-    return positional, force_reset, reconsensus_only, no_prompt, focus_note
+    return positional, force_reset, reconsensus_only, no_prompt, anonymize, focus_note
 
 
 def resolve_study_dir(cli_args: list[str]) -> str:
@@ -117,8 +121,10 @@ def run(
     reconsensus_only: bool,
     no_prompt: bool,
     cli_focus: str,
+    anonymize: bool = False,
 ) -> None:
     start_time = time.time()
+    is_anonymized = bool(anonymize or config.get("anonymize", False))
     study_dir = resolve_study_dir(cli_args)
     if not os.path.isdir(study_dir):
         print(f"[ERROR] Study directory not found: {study_dir}", file=sys.stderr)
@@ -163,7 +169,18 @@ def run(
 
     clinical_focus = load_clinical_focus(study_dir, cli_focus, no_prompt)
 
-    if os.path.exists(meta_path) and not force_reset:
+    need_extract = not os.path.exists(meta_path) or force_reset
+    if not need_extract and is_anonymized:
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                existing_meta = json.load(mf)
+            if not existing_meta.get("anonymized", False):
+                print("[ANONYMIZE] Existing metadata is not anonymized. Re-extracting with PHI scrubbing...")
+                need_extract = True
+        except Exception:
+            need_extract = True
+
+    if not need_extract:
         print(
             "=== [STEP 1/3] SKIPPING EXTRACTION "
             f"(Found existing {os.path.basename(meta_path)}) ==="
@@ -181,6 +198,8 @@ def run(
         command = [config["python_exe"], extract_script, study_dir]
         if force_reset:
             command.append("--force")
+        if is_anonymized:
+            command.append("--anonymize")
         subprocess.run(command, check=True)
 
     if not os.path.exists(meta_path):
@@ -202,7 +221,7 @@ def run(
         context_parts.append(
             f"StudyDescription={meta['study_description']}"
         )
-    if meta.get("parent_folder"):
+    if meta.get("parent_folder") and not is_anonymized:
         context_parts.append(f"FolderContext={meta['parent_folder']}")
 
     if clinical_focus:
@@ -387,5 +406,5 @@ def main(argv: list[str] | None = None, script_dir: str | None = None) -> None:
     defaults = DEFAULT_CONFIG.copy()
     defaults["scripts_dir"] = directory
     config = load_config(defaults, directory)
-    positional, force_reset, reconsensus_only, no_prompt, cli_focus = parse_cli_options(arguments)
-    run(positional, config, directory, force_reset, reconsensus_only, no_prompt, cli_focus)
+    positional, force_reset, reconsensus_only, no_prompt, anonymize, cli_focus = parse_cli_options(arguments)
+    run(positional, config, directory, force_reset, reconsensus_only, no_prompt, cli_focus, anonymize=anonymize)
