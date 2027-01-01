@@ -234,12 +234,19 @@ def run(
         recommended_slices = info.get("recommended_slices", [])
         total_in_series = info.get("total_slices", "?")
         plane = info.get("plane", "Unknown")
+        sequence = info.get("sequence", "Unknown")
+        tr_ms = info.get("tr_ms")
+        te_ms = info.get("te_ms")
         thickness = info.get("slice_thickness_mm")
         spacing = info.get("pixel_spacing_mm")
 
         meta_notes = []
         if plane and plane != "Unknown":
             meta_notes.append(f"VerifiedPlane={plane}")
+        if sequence and sequence != "Unknown":
+            meta_notes.append(f"VerifiedSequence={sequence}")
+        if tr_ms is not None and te_ms is not None:
+            meta_notes.append(f"TR={tr_ms}ms/TE={te_ms}ms")
         if thickness is not None:
             meta_notes.append(f"SliceThickness={thickness}mm")
         if spacing is not None:
@@ -282,7 +289,7 @@ def run(
 
             print(
                 f"[{processed_count}/{total_slices}] "
-                f"Analyzing {series_name} [{plane}] / {slice_filename} ...",
+                f"Analyzing {series_name} [{plane} | {sequence}] / {slice_filename} ...",
                 flush=True,
             )
             start = time.time()
@@ -313,7 +320,7 @@ def run(
                 raise SystemExit(1)
 
             elapsed = time.time() - start
-            header = f"=== SERIES: {series_name} | PLANE: {plane} | SLICE: {slice_filename} ==="
+            header = f"=== SERIES: {series_name} | PLANE: {plane} | SEQUENCE: {sequence} | SLICE: {slice_filename} ==="
             formatted_report = f"{header}\n{slice_report.strip()}"
             with open(
                 slice_output_path,
