@@ -21,7 +21,7 @@
       "1. Stay strictly within the verified anatomical region from DICOM metadata and visible anatomy.",
       "2. Describe ONLY structures actually visible on THIS strip. Do NOT invent out-of-plane structures.",
       "3. Do NOT overcall a tear, herniation, or focal lesion unless an unambiguous signal/contour abnormality is clearly visible and supported across adjacent slices.",
-      "4. Thin labeled lines overlaid ONLY on the CENTER TARGET panel are geometric cross-reference markers showing where orthogonal series intersect this slice—NEVER interpret them as tears, vessels, artifacts, or pathology.",
+      "4. Thin labeled lines overlaid ONLY on the CENTER TARGET panel are geometric cross-reference markers showing where orthogonal series intersect this slice—NEVER interpret them as tears, vessels, artifacts, or pathology. If `intersecting_slice_range` or `span_norm` is present, treat it strictly as the full geometric span of target slices intersected by the plane (including `span_norm: 1.0` for full-stack coverage), NOT as a focal lesion, extent of pathology, or clinical severity.",
       "5. Respect MRI physics: T1-WI without 'fs'/'stir' is NOT fat-suppressed (bright marrow/fat on T1 is normal; edema/sclerosis/fluid on T1 is hypointense).",
       "6. Follow the EXACT output template requested by the user. Never output code."
     ],
@@ -68,7 +68,7 @@
       "### 1. Параметры исследования и качество",
       "- **Модальность, режимы и проекции:** (перечислить проекции: аксиальная, сагиттальная, коронарная и режимы строго по именам серий)",
       "- **Изученные серии и конкретные срезы:** (точные имена серий и файлов `triplet_fXXX.png`)",
-      "- **Качество и ограничения:**",
+      "- **Качество и ограничения:** (указать артефакты/толщину срезов и при наличии в отчётах — геометрические ограничения ортогональных серий и пересечений)",
       "",
       "### 2. Выявленные особенности по сериям (Детально)",
       "- (Краткий итог по каждой серии с указанием конкретных `triplet_fXXX.png`, где отмечены отклонения или норма)",

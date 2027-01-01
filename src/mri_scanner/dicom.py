@@ -243,9 +243,9 @@ def find_nearest_intersecting_slice(
     c1 = np.array(src_geom["orientation_cosines"][3:6], dtype=np.float64)
     spacing1 = src_geom.get("pixel_spacing_mm") or [1.0, 1.0]
     shape1 = src_geom.get("matrix_shape") or [1, 1]
-    src_origin = np.array(src_origins[src_slice_idx], dtype=np.float64)
+    p1 = np.array(src_origins[src_slice_idx], dtype=np.float64)
     src_center = (
-        src_origin
+        p1
         + r1 * (float(shape1[1]) * float(spacing1[1]) * 0.5)
         + c1 * (float(shape1[0]) * float(spacing1[0]) * 0.5)
     )
@@ -270,9 +270,14 @@ def find_nearest_intersecting_slice(
 
     for idx, dst_origin_raw in enumerate(dst_origins):
         p2 = np.array(dst_origin_raw, dtype=np.float64)
-        dist_center = abs(float(np.dot(src_center - p2, n2)))
-        if dist_center < fallback_dist:
-            fallback_dist = dist_center
+        dst_center = (
+            p2
+            + r2 * (float(shape2[1]) * float(spacing2[1]) * 0.5)
+            + c2 * (float(shape2[0]) * float(spacing2[0]) * 0.5)
+        )
+        plane_dist = abs(float(np.dot(src_center - dst_center, n2)))
+        if plane_dist < fallback_dist:
+            fallback_dist = plane_dist
             fallback_idx = idx
 
         seg = compute_cross_reference_segment(src_geom, src_slice_idx, dst_geom, idx)
@@ -284,24 +289,13 @@ def find_nearest_intersecting_slice(
         v0c = max(0.0, min(1.0, float(v0)))
         u1c = max(0.0, min(1.0, float(u1)))
         v1c = max(0.0, min(1.0, float(v1)))
-        seg_len = float(((u1c - u0c) ** 2 + (v1c - v0c) ** 2) ** 0.5)
+        seg_len = float(np.hypot(u1c - u0c, v1c - v0c))
         if seg_len < 0.05:
             continue
 
-        dst_center = (
-            p2
-            + r2 * (float(shape2[1]) * float(spacing2[1]) * 0.5)
-            + c2 * (float(shape2[0]) * float(spacing2[0]) * 0.5)
-        )
-        um, vm = 0.5 * (u0c + u1c), 0.5 * (v0c + v1c)
-        mid_3d = (
-            src_origin
-            + r1 * (um * float(shape1[1]) * float(spacing1[1]))
-            + c1 * (vm * float(shape1[0]) * float(spacing1[0]))
-        )
-        line_to_center_mm = float(np.linalg.norm(mid_3d - dst_center))
-        mid_penalty_mm = abs(idx - dst_mid) * 0.25
-        key = (round(line_to_center_mm + mid_penalty_mm, 4), -seg_len, abs(idx - dst_mid))
+        # Continuous distance from dst slice plane to src_center, with a tiny tie-breaker
+        # for identical distances (no buckets, no edge-flipping).
+        key = (plane_dist, -seg_len, abs(idx - dst_mid) * 1e-3)
         if best_key is None or key < best_key:
             best_key = key
             best_idx = idx
@@ -785,19 +779,28 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
                         (u0, v0), (u1, v1) = seg
                         p0 = (max(0.0, min(1.0, float(u0))), max(0.0, min(1.0, float(v0))))
                         p1 = (max(0.0, min(1.0, float(u1))), max(0.0, min(1.0, float(v1))))
-                        chord = float(((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2) ** 0.5)
+                        chord = min(1.0, float(np.hypot(p1[0] - p0[0], p1[1] - p0[1])))
                         short_plane = dst_plane.replace("Oblique ", "Obl-")[:3].upper()
                         label = f"{short_plane} f{ref_idx + 1:02d}"
                         overlays.append({"p0": p0, "p1": p1, "label": label})
-                        anchors.append(
-                            {
-                                "target_series": dst_name,
-                                "target_plane": dst_plane,
-                                "ref_slice": f"f{ref_idx + 1:03d}",
-                                "approx_depth": round((ref_idx + 1) / dst_count, 2),
-                                "intersection_chord_norm": round(chord, 4),
-                            }
+
+                        span_info = compute_intersecting_slice_span(
+                            src_geom=src_geom,
+                            src_slice_idx=zero_based_idx,
+                            dst_geom=dst_data["geometry"],
                         )
+                        anchor = {
+                            "target_series": dst_name,
+                            "target_plane": dst_plane,
+                            "ref_slice": f"f{ref_idx + 1:03d}",
+                            "approx_depth": round((ref_idx + 1) / dst_count, 2),
+                            "intersection_chord_norm": round(chord, 4),
+                        }
+                        if span_info is not None:
+                            slice_range, span_norm = span_info
+                            anchor["intersecting_slice_range"] = slice_range
+                            anchor["span_norm"] = span_norm
+                        anchors.append(anchor)
 
             triplet_img = build_triplet_image(
                 uint8_list=data["uint8_list"],
@@ -843,6 +846,41 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
     with open(meta_path, "w", encoding="utf-8") as meta_file:
         json.dump(study_info, meta_file, ensure_ascii=False, indent=2)
     print(f"[META SAVED] {meta_path}")
+
+def compute_intersecting_slice_span(
+    src_geom: dict,
+    src_slice_idx: int,
+    dst_geom: dict,
+    min_chord_norm: float = 0.05,
+) -> tuple[list[str], float] | None:
+    """
+    Returns (slice_names, span_norm) for all dst slices whose plane intersects
+    src_slice_idx inside the normalized [0, 1] FOV with chord length >= min_chord_norm.
+    """
+    dst_origins = (dst_geom or {}).get("slice_origins_mm") or []
+    dst_count = len(dst_origins)
+    if dst_count == 0:
+        return None
+
+    hit_indices: list[int] = []
+    for idx in range(dst_count):
+        seg = compute_cross_reference_segment(src_geom, src_slice_idx, dst_geom, idx)
+        if seg is None:
+            continue
+        (u0, v0), (u1, v1) = seg
+        p0 = (max(0.0, min(1.0, float(u0))), max(0.0, min(1.0, float(v0))))
+        p1 = (max(0.0, min(1.0, float(u1))), max(0.0, min(1.0, float(v1))))
+        chord = min(1.0, float(np.hypot(p1[0] - p0[0], p1[1] - p0[1])))
+        if chord >= min_chord_norm:
+            hit_indices.append(idx)
+
+    if not hit_indices:
+        return None
+
+    first_idx, last_idx = hit_indices[0], hit_indices[-1]
+    slice_range = [f"f{first_idx + 1:03d}", f"f{last_idx + 1:03d}"]
+    span_norm = round((last_idx - first_idx + 1) / dst_count, 2)
+    return slice_range, span_norm
 
 
 def main(argv: list[str] | None = None, script_dir: str | None = None) -> None:

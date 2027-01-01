@@ -2,6 +2,9 @@ import json
 import sys
 from pathlib import Path
 
+import math
+from mri_scanner import dicom
+
 import numpy as np
 import pydicom
 from pydicom.dataset import Dataset, FileDataset
@@ -328,3 +331,74 @@ def test_extract_anonymize_strips_folder_context(tmp_path: Path):
     assert meta["study_folder"] == "ANONYMIZED_STUDY"
     assert meta["parent_folder"] == ""
     assert "Иванов" not in json.dumps(meta, ensure_ascii=False)
+
+def test_compute_cross_reference_segment_oblique_and_clamped():
+    # Косая плоскость ~20° вокруг оси Y относительно аксиального среза
+    angle = math.radians(20.0)
+    r2 = [math.cos(angle), 0.0, -math.sin(angle)]
+    c2 = [0.0, 1.0, 0.0]
+
+    src_geom = {
+        "orientation_cosines": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "normal": [0.0, 0.0, 1.0],
+        "origin_mm": [-80.0, -80.0, 0.0],
+        "slice_origins_mm": [[-80.0, -80.0, 0.0]],
+        "slice_positions_mm": [0.0],
+        "pixel_spacing_mm": [0.5, 0.5],
+        "matrix_shape": [320, 320],
+    }
+    dst_geom = {
+        "orientation_cosines": r2 + c2,
+        "normal": [math.sin(angle), 0.0, math.cos(angle)],
+        "origin_mm": [-80.0, -80.0, 0.0],
+        "slice_origins_mm": [[-80.0, -80.0, 0.0]],
+        "slice_positions_mm": [0.0],
+        "pixel_spacing_mm": [0.5, 0.5],
+        "matrix_shape": [320, 320],
+    }
+
+    seg = dicom.compute_cross_reference_segment(src_geom, 0, dst_geom, 0)
+    assert seg is not None
+    (u0, v0), (u1, v1) = seg
+    for coord in (u0, v0, u1, v1):
+        assert 0.0 <= coord <= 1.0
+
+    chord = math.hypot(u1 - u0, v1 - v0)
+    assert 0.0 <= chord <= 1.0
+
+
+def test_find_nearest_intersecting_slice_avoids_edge_and_bounds_chord():
+    src_origins = [[-80.0, -80.0, z] for z in range(-40, 45, 5)]
+    dst_origins = [[x, -80.0, -40.0] for x in range(-40, 45, 5)]
+
+    src_geom = {
+        "orientation_cosines": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "normal": [0.0, 0.0, 1.0],
+        "origin_mm": src_origins[0],
+        "slice_origins_mm": src_origins,
+        "slice_positions_mm": [float(p[2]) for p in src_origins],
+        "pixel_spacing_mm": [0.5, 0.5],
+        "matrix_shape": [320, 320],
+    }
+    dst_geom = {
+        "orientation_cosines": [0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+        "normal": [-1.0, 0.0, 0.0],
+        "origin_mm": dst_origins[0],
+        "slice_origins_mm": dst_origins,
+        "slice_positions_mm": [float(p[0]) for p in dst_origins],
+        "pixel_spacing_mm": [0.5, 0.5],
+        "matrix_shape": [320, 320],
+    }
+
+    mid_src = len(src_origins) // 2
+    ref_idx = dicom.find_nearest_intersecting_slice(src_geom, mid_src, dst_geom)
+    assert ref_idx is not None
+    assert 0 < ref_idx < len(dst_origins) - 1
+
+    seg = dicom.compute_cross_reference_segment(src_geom, mid_src, dst_geom, ref_idx)
+    assert seg is not None
+    (u0, v0), (u1, v1) = seg
+    p0 = (max(0.0, min(1.0, float(u0))), max(0.0, min(1.0, float(v0))))
+    p1 = (max(0.0, min(1.0, float(u1))), max(0.0, min(1.0, float(v1))))
+    chord = min(1.0, math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+    assert 0.05 <= chord <= 1.0
