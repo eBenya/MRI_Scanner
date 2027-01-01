@@ -31,6 +31,34 @@ def render_prompt(template_value, **kwargs) -> str:
     return raw_text.format(**kwargs)
 
 
+def parse_cli_options(argv: list[str]) -> tuple[list[str], bool, bool, bool, str]:
+    positional = []
+    force_reset = False
+    reconsensus_only = False
+    no_prompt = False
+    focus_note = ""
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--force":
+            force_reset = True
+        elif arg == "--reconsensus":
+            reconsensus_only = True
+        elif arg == "--no-prompt":
+            no_prompt = True
+        elif arg == "--focus" and i + 1 < len(argv):
+            focus_note = argv[i + 1].strip()
+            i += 1
+        elif arg.startswith("--focus="):
+            focus_note = arg.split("=", 1)[1].strip()
+        else:
+            positional.append(arg)
+        i += 1
+
+    return positional, force_reset, reconsensus_only, no_prompt, focus_note
+
+
 def resolve_study_dir(cli_args: list[str]) -> str:
     raw = cli_args[0] if cli_args else os.environ.get("MRI_TARGET", "")
     cleaned = raw.strip().strip('"').rstrip("\\/")
@@ -43,7 +71,53 @@ def resolve_study_dir(cli_args: list[str]) -> str:
     return os.path.abspath(cleaned)
 
 
-def run(cli_args: list[str], config: dict, script_dir: str, force_reset: bool) -> None:
+def prompt_interactive_focus() -> str:
+    if not sys.stdin or not sys.stdin.isatty():
+        return ""
+    print("\n----------------------------------------------------------")
+    print("Уточняющая клиническая задача для ИИ (опционально)")
+    print("Например: «поиск очагов демиелинизации» или «оценка ПКС и менисков».")
+    try:
+        user_input = input("Введите задачу или нажмите Enter для стандартного обзора: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+    print("----------------------------------------------------------")
+    return user_input
+
+
+def load_clinical_focus(study_dir: str, cli_focus: str, no_prompt: bool) -> str:
+    notes = []
+    note_file = os.path.join(study_dir, "clinical_note.txt")
+    if os.path.exists(note_file):
+        try:
+            with open(note_file, "r", encoding="utf-8") as f:
+                text = f.read().strip()
+                if text:
+                    notes.append(text)
+                    print(f"[INFO] Загружен файл clinical_note.txt: {text}")
+        except Exception:
+            pass
+
+    if cli_focus:
+        notes.append(cli_focus)
+    elif not no_prompt:
+        interactive_text = prompt_interactive_focus()
+        if interactive_text:
+            notes.append(interactive_text)
+
+    return " | ".join(notes)
+
+
+def run(
+    cli_args: list[str],
+    config: dict,
+    script_dir: str,
+    force_reset: bool,
+    reconsensus_only: bool,
+    no_prompt: bool,
+    cli_focus: str,
+) -> None:
     start_time = time.time()
     study_dir = resolve_study_dir(cli_args)
     if not os.path.isdir(study_dir):
@@ -81,7 +155,13 @@ def run(cli_args: list[str], config: dict, script_dir: str, force_reset: bool) -
     if force_reset and os.path.exists(reports_dir):
         print("[FORCE] Clearing previous reports directory...")
         shutil.rmtree(reports_dir)
+    elif reconsensus_only and os.path.exists(final_report_path):
+        print("[RECONSENSUS] Removing previous analysis_report.md (keeping cached slices)...")
+        os.remove(final_report_path)
+
     os.makedirs(reports_dir, exist_ok=True)
+
+    clinical_focus = load_clinical_focus(study_dir, cli_focus, no_prompt)
 
     if os.path.exists(meta_path) and not force_reset:
         print(
@@ -124,6 +204,11 @@ def run(cli_args: list[str], config: dict, script_dir: str, force_reset: bool) -
         )
     if meta.get("parent_folder"):
         context_parts.append(f"FolderContext={meta['parent_folder']}")
+
+    if clinical_focus:
+        context_parts.append(f"CLINICAL_FOCUS={clinical_focus}")
+        print(f"[FOCUS] Active clinical task: {clinical_focus}")
+
     study_context = (
         "VERIFIED DICOM METADATA: " + ", ".join(context_parts) + ". "
         if context_parts
@@ -148,6 +233,11 @@ def run(cli_args: list[str], config: dict, script_dir: str, force_reset: bool) -
     for series_name, info in series_map.items():
         recommended_slices = info.get("recommended_slices", [])
         total_in_series = info.get("total_slices", "?")
+        thickness = info.get("slice_thickness_mm")
+        spacing = info.get("pixel_spacing_mm")
+        geom_note = ""
+        if thickness is not None or spacing is not None:
+            geom_note = f" (SliceThickness={thickness}mm, PixelSpacing={spacing}mm)"
 
         for slice_filename in recommended_slices:
             processed_count += 1
@@ -192,7 +282,7 @@ def run(cli_args: list[str], config: dict, script_dir: str, force_reset: bool) -
             user_prompt = render_prompt(
                 prompts_config["slice_user"],
                 study_context=study_context,
-                series_name=series_name,
+                series_name=f"{series_name}{geom_note}",
                 slice_fn=slice_filename,
                 total_in_series=total_in_series,
             )
@@ -216,13 +306,15 @@ def run(cli_args: list[str], config: dict, script_dir: str, force_reset: bool) -
                 raise SystemExit(1)
 
             elapsed = time.time() - start
+            header = f"=== SERIES: {series_name} | SLICE: {slice_filename} ==="
+            formatted_report = f"{header}\n{slice_report.strip()}"
             with open(
                 slice_output_path,
                 "w",
                 encoding="utf-8",
             ) as slice_file:
-                slice_file.write(slice_report + "\n")
-            raw_blocks.append(slice_report)
+                slice_file.write(formatted_report + "\n")
+            raw_blocks.append(formatted_report)
             print(
                 f"    -> Done in {elapsed:.1f}s | "
                 f"Saved: {os.path.basename(slice_output_path)}"
@@ -281,6 +373,5 @@ def main(argv: list[str] | None = None, script_dir: str | None = None) -> None:
     defaults = DEFAULT_CONFIG.copy()
     defaults["scripts_dir"] = directory
     config = load_config(defaults, directory)
-    force_reset = "--force" in arguments
-    filtered_args = [arg for arg in arguments if arg != "--force"]
-    run(filtered_args, config, directory, force_reset)
+    positional, force_reset, reconsensus_only, no_prompt, cli_focus = parse_cli_options(arguments)
+    run(positional, config, directory, force_reset, reconsensus_only, no_prompt, cli_focus)
