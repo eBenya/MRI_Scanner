@@ -41,6 +41,16 @@ def _setup_mock_workspace(tmp_path: Path, parent_name: str = "Сидоров_П�
                 "slice_thickness_mm": 3.0,
                 "pixel_spacing_mm": [0.5, 0.5],
                 "recommended_slices": ["triplet_f004.png", "triplet_f010.png"],
+                "cross_references": {
+                    "triplet_f004.png": [
+                        {
+                            "target_series": "SE2_sag",
+                            "target_plane": "Sagittal",
+                            "ref_slice": "f006",
+                            "approx_depth": 0.5,
+                        }
+                    ]
+                },
             }
         },
     }
@@ -136,6 +146,36 @@ def test_pipeline_passes_verified_metadata_and_focus(tmp_path: Path):
     final_report = study_dir / "_agent_workspace" / "reports" / "analysis_report.md"
     assert final_report.exists()
     assert "Final Report" in final_report.read_text(encoding="utf-8")
+
+
+def test_pipeline_injects_cross_ref_context(tmp_path: Path):
+    study_dir = _setup_mock_workspace(tmp_path)
+    cfg = _base_config()
+    cfg["prompts"]["slice_user"] = "USER: {series_name} | {slice_fn} | {cross_ref_context}"
+    cfg["cross_reference_lines"] = True
+
+    recorded_users = []
+
+    def fake_call_llm(config, model, sys_prompt, user_prompt, image_path=None):
+        if image_path:
+            recorded_users.append(user_prompt)
+            return "Slice ok."
+        return "Consensus ok."
+
+    with patch("mri_scanner.pipeline.call_llm", side_effect=fake_call_llm):
+        pipeline.run(
+            cli_args=[str(study_dir)],
+            config=cfg,
+            script_dir=str(SRC_DIR),
+            force_reset=False,
+            reconsensus_only=False,
+            no_prompt=True,
+            anonymize=False,
+            cli_focus="",
+        )
+
+    assert "SE2_sag (Sagittal, ~f006)" in recorded_users[0]
+    assert "unavailable" in recorded_users[1]
 
 
 def test_pipeline_anonymize_hides_folder_context_from_llm(tmp_path: Path):

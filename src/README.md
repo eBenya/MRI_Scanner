@@ -10,11 +10,11 @@
 * `extract_mri.py` — запуск только этапа распаковки DICOM, рендера срезов/триптихов и сбора метаданных (`study_meta.json`).
 * `ask_medgemma.py` — CLI-утилита для ручных точечных запросов по конкретному срезу или триптиху.
 * `install_mri.py` — интерактивный установщик зависимостей (`pydicom`, `numpy`, `pillow`) и интеграции в контекстное меню ОС.
-* `mri_config.json` — конфигурация API, модели, глубин срезов (`slice_depths`) и системных промптов.
+* `mri_config.json` — конфигурация API, модели, глубин срезов (`slice_depths`), флага `cross_reference_lines` и системных промптов.
 * `MRI_Scaner_Colab_Ollama.ipynb` — Jupyter-ноутбук для запуска пайплайна в Google Colab через Ollama.
 * `mri_scanner/` — внутренние пакетные модули:
-  * `dicom.py` — чтение DICOM, анонимизация PHI, 3D-сортировка, определение плоскости (`ImageOrientationPatient`) и импульсной последовательности (`TR/TE/TI`), рендер PNG/триптихов.
-  * `pipeline.py` — оркестрация Map-Reduce анализа, кэширование, обработка CLI-флагов и клинического фокуса.
+  * `dicom.py` — чтение DICOM, анонимизация PHI, 3D-сортировка, определение плоскости (`ImageOrientationPatient`) и импульсной последовательности (`TR/TE/TI`), расчёт пересечений плоскостей (`compute_cross_reference_segment`), рендер PNG/триптихов с опциональным оверлеем на `TARGET`.
+  * `pipeline.py` — оркестрация Map-Reduce анализа, безопасный рендер промптов, формирование текстового якоря пересечений (`build_cross_ref_context`), кэширование, обработка CLI-флагов и клинического фокуса.
   * `ask.py` — логика точечных запросов по одиночным срезам и триптихам.
   * `api.py` — HTTP-клиент для OpenAI-совместимого `/v1/chat/completions` API.
   * `config.py` — загрузка конфигурации из `src/mri_config.json` или `~/.config/opencode/mri_config.json`.
@@ -41,12 +41,12 @@ python src/run_mri_pipeline.py "path/to/study/folder"
 ### Выходные файлы (`_agent_workspace/`)
 ```text
 _agent_workspace/
-├── study_meta.json          # Метаданные исследования, плоскости, последовательности, размеры и список триптихов
+├── study_meta.json          # Метаданные исследования, плоскости, последовательности, геометрия серий и cross_references
 ├── renders/
 │   ├── grid_<серия>.png     # Обзорный контакт-лист всех кадров серии
 │   └── <серия>/
 │       ├── f001.png ...     # Отдельные нормализованные 8-битные срезы
-│       └── triplet_f005.png # 2.5D-триптихи [PREV | TARGET | NEXT]
+│       └── triplet_f005.png # 2.5D-триптихи [PREV | TARGET | NEXT] (с линиями пересечения на TARGET при cross_reference_lines=true)
 └── reports/
     ├── <серия>_triplet_f005.txt # Кэш покадрового анализа
     ├── raw_findings.txt         # Сводный текст всех черновиков для этапа консенсуса
@@ -80,6 +80,7 @@ _agent_workspace/
 | `python_exe` | `"python"` | Путь к интерпретатору Python для запуска подпроцессов. |
 | `workspace_dir` | `"_agent_workspace"` | Имя служебной папки внутри директории исследования. |
 | `anonymize` | `false` | Постоянный режим анонимизации персональных данных (эквивалент флага `--anonymize`). |
+| `cross_reference_lines` | `true` | Включает расчёт и отрисовку статических линий пересечения плоскостей на панели `TARGET` триптихов и передачу `{cross_ref_context}` в промпт. |
 | `api_url` | `"http://localhost:1234/v1/chat/completions"` | Эндпоинт локального OpenAI-совместимого сервера. |
 | `vision_model` | `"medgemma-27b-it"` | Модель для анализа триптихов (Этап 1). |
 | `consensus_model` | `"medgemma-27b-it"` | Модель для финального синтеза отчёта (Этап 2). |
@@ -99,6 +100,7 @@ _agent_workspace/
 | `{series_name}` | `slice_user` | Имя серии + вычисленная плоскость (`VerifiedPlane`), последовательность (`VerifiedSequence`) и размеры (`SliceThickness`, `PixelSpacing`). |
 | `{slice_fn}` | `slice_user` | Имя файла текущего триптиха (например, `triplet_f018.png`). |
 | `{total_in_series}` | `slice_user` | Общее число срезов в серии. |
+| `{cross_ref_context}` | `slice_user` | Краткий текстовый якорь о пересечениях текущего среза `TARGET` с другими сериями исследования (или статус `disabled`/`unavailable`). |
 | `{raw_findings}` | `consensus_user` | Объединённый текст всех покадровых отчётов. |
 
 ---

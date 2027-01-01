@@ -10,7 +10,8 @@
   "slice_depths": [0.15, 0.27, 0.39, 0.50, 0.61, 0.73, 0.85],
   "edge_margin_slices": 2,
   "triplet_tile_size": 512,
-  "anonymize": false,
+  "anonymize": true,
+  "cross_reference_lines": true,
   "prompts": {
     "slice_system": [
       "You are a senior radiology AI assistant. {study_context}",
@@ -20,11 +21,13 @@
       "1. Stay strictly within the verified anatomical region from DICOM metadata and visible anatomy.",
       "2. Describe ONLY structures actually visible on THIS strip. Do NOT invent out-of-plane structures.",
       "3. Do NOT overcall a tear, herniation, or focal lesion unless an unambiguous signal/contour abnormality is clearly visible and supported across adjacent slices.",
-      "4. Respect MRI physics: T1-WI without 'fs'/'stir' is NOT fat-suppressed (bright marrow/fat on T1 is normal; edema/sclerosis/fluid on T1 is hypointense).",
-      "5. Follow the EXACT output template requested by the user. Never output code."
+      "4. Thin labeled lines overlaid ONLY on the CENTER TARGET panel are geometric cross-reference markers showing where orthogonal series intersect this slice—NEVER interpret them as tears, vessels, artifacts, or pathology.",
+      "5. Respect MRI physics: T1-WI without 'fs'/'stir' is NOT fat-suppressed (bright marrow/fat on T1 is normal; edema/sclerosis/fluid on T1 is hypointense).",
+      "6. Follow the EXACT output template requested by the user. Never output code."
     ],
     "slice_user": [
       "Analyze MRI triplet `{slice_fn}` (focusing on the CENTER TARGET slice out of {total_in_series}) from series `{series_name}`.",
+      "{cross_ref_context}",
       "Respond strictly using this exact standardized template (in English):",
       "",
       "### 1. Visible Anatomical Structures & Plane",

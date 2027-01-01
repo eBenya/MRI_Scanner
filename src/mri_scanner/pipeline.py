@@ -20,8 +20,14 @@ DEFAULT_CONFIG = {
     "temperature": 0.1,
     "max_tokens": 2500,
     "anonymize": False,
+    "cross_reference_lines": True,
     "prompts": {},
 }
+
+
+class _SafeDict(dict):
+    def __missing__(self, key):
+        return ""
 
 
 def render_prompt(template_value, **kwargs) -> str:
@@ -29,7 +35,23 @@ def render_prompt(template_value, **kwargs) -> str:
         raw_text = "\n".join(str(line) for line in template_value)
     else:
         raw_text = str(template_value)
-    return raw_text.format(**kwargs)
+    return raw_text.format_map(_SafeDict(**kwargs))
+
+
+def build_cross_ref_context(series_info: dict, slice_filename: str, enabled: bool) -> str:
+    if not enabled:
+        return "Cross-reference lines: disabled."
+    xref_map = series_info.get("cross_references")
+    if not isinstance(xref_map, dict) or slice_filename not in xref_map:
+        return "Cross-reference lines: unavailable (missing DICOM geometry)."
+    anchors = xref_map.get(slice_filename) or []
+    if not anchors:
+        return "Cross-reference lines: none intersecting this slice FOV."
+    parts = [
+        f"{a.get('target_series', '?')} ({a.get('target_plane', 'Unknown')}, ~{a.get('ref_slice', '?')})"
+        for a in anchors
+    ]
+    return "Cross-reference lines on TARGET panel: intersected by " + "; ".join(parts) + "."
 
 
 def parse_cli_options(argv: list[str]) -> tuple[list[str], bool, bool, bool, bool, str]:
@@ -125,6 +147,7 @@ def run(
 ) -> None:
     start_time = time.time()
     is_anonymized = bool(anonymize or config.get("anonymize", False))
+    enable_xref = bool(config.get("cross_reference_lines", True))
     study_dir = resolve_study_dir(cli_args)
     if not os.path.isdir(study_dir):
         print(f"[ERROR] Study directory not found: {study_dir}", file=sys.stderr)
@@ -306,6 +329,8 @@ def run(
                     )
                     continue
 
+            cross_ref_context = build_cross_ref_context(info, slice_filename, enable_xref)
+
             print(
                 f"[{processed_count}/{total_slices}] "
                 f"Analyzing {series_name} [{plane} | {sequence}] / {slice_filename} ...",
@@ -318,6 +343,7 @@ def run(
                 series_name=f"{series_name}{series_meta_str}",
                 slice_fn=slice_filename,
                 total_in_series=total_in_series,
+                cross_ref_context=cross_ref_context,
             )
             try:
                 slice_report = call_llm(

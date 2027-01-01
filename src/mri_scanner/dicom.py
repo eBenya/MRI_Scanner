@@ -17,6 +17,7 @@ DEFAULT_CONFIG = {
     "edge_margin_slices": 2,
     "triplet_tile_size": 512,
     "anonymize": False,
+    "cross_reference_lines": True,
 }
 
 PHI_TAGS = (
@@ -95,12 +96,6 @@ def _detect_pulse_sequence(dataset: pydicom.Dataset, series_description: str = "
         seq_tokens = {str(x).strip().upper() for x in raw_seq}
     else:
         seq_tokens = {str(raw_seq).strip().upper()} if raw_seq else set()
-
-    raw_var = getattr(dataset, "SequenceVariant", "")
-    if isinstance(raw_var, (list, tuple, pydicom.multival.MultiValue)):
-        var_tokens = {str(x).strip().upper() for x in raw_var}
-    else:
-        var_tokens = {str(raw_var).strip().upper()} if raw_var else set()
 
     raw_opts = getattr(dataset, "ScanOptions", "")
     if isinstance(raw_opts, (list, tuple, pydicom.multival.MultiValue)):
@@ -205,14 +200,231 @@ def _spatial_sort_key(dataset: pydicom.Dataset, fallback_instance: int) -> tuple
     return (1, 0.0, fallback_instance)
 
 
+def _compute_slice_geometry(dataset: pydicom.Dataset) -> dict | None:
+    """Extracts 3D plane basis vectors and position from a single DICOM dataset."""
+    orient = getattr(dataset, "ImageOrientationPatient", None)
+    pos = getattr(dataset, "ImagePositionPatient", None)
+    if orient is None or pos is None or len(orient) < 6 or len(pos) < 3:
+        return None
+    try:
+        row_cos = np.array([float(orient[0]), float(orient[1]), float(orient[2])], dtype=np.float64)
+        col_cos = np.array([float(orient[3]), float(orient[4]), float(orient[5])], dtype=np.float64)
+        normal = np.cross(row_cos, col_cos)
+        norm_len = float(np.linalg.norm(normal))
+        if norm_len < 1e-9:
+            return None
+        normal = normal / norm_len
+        origin = np.array([float(pos[0]), float(pos[1]), float(pos[2])], dtype=np.float64)
+        slice_loc = float(np.dot(origin, normal))
+        return {
+            "orientation_cosines": [round(float(x), 6) for x in list(row_cos) + list(col_cos)],
+            "normal": [round(float(x), 6) for x in normal],
+            "origin_mm": [round(float(x), 4) for x in origin],
+            "slice_pos_mm": round(slice_loc, 4),
+        }
+    except Exception:
+        return None
+
+def find_nearest_intersecting_slice(
+    src_geom: dict,
+    src_slice_idx: int,
+    dst_geom: dict,
+) -> int | None:
+    if not src_geom or not dst_geom:
+        return None
+    src_origins = src_geom.get("slice_origins_mm") or []
+    dst_origins = dst_geom.get("slice_origins_mm") or []
+    if not (0 <= src_slice_idx < len(src_origins)) or not dst_origins:
+        return None
+    if not src_geom.get("orientation_cosines") or not dst_geom.get("orientation_cosines"):
+        return None
+
+    r1 = np.array(src_geom["orientation_cosines"][:3], dtype=np.float64)
+    c1 = np.array(src_geom["orientation_cosines"][3:6], dtype=np.float64)
+    spacing1 = src_geom.get("pixel_spacing_mm") or [1.0, 1.0]
+    shape1 = src_geom.get("matrix_shape") or [1, 1]
+    src_origin = np.array(src_origins[src_slice_idx], dtype=np.float64)
+    src_center = (
+        src_origin
+        + r1 * (float(shape1[1]) * float(spacing1[1]) * 0.5)
+        + c1 * (float(shape1[0]) * float(spacing1[0]) * 0.5)
+    )
+
+    r2 = np.array(dst_geom["orientation_cosines"][:3], dtype=np.float64)
+    c2 = np.array(dst_geom["orientation_cosines"][3:6], dtype=np.float64)
+    n2 = np.cross(r2, c2)
+    n2_norm = float(np.linalg.norm(n2))
+    if n2_norm < 1e-9:
+        return None
+    n2 /= n2_norm
+
+    spacing2 = dst_geom.get("pixel_spacing_mm") or [1.0, 1.0]
+    shape2 = dst_geom.get("matrix_shape") or [1, 1]
+    dst_count = len(dst_origins)
+    dst_mid = 0.5 * (dst_count - 1)
+
+    best_idx = None
+    best_key = None
+    fallback_idx = None
+    fallback_dist = float("inf")
+
+    for idx, dst_origin_raw in enumerate(dst_origins):
+        p2 = np.array(dst_origin_raw, dtype=np.float64)
+        dist_center = abs(float(np.dot(src_center - p2, n2)))
+        if dist_center < fallback_dist:
+            fallback_dist = dist_center
+            fallback_idx = idx
+
+        seg = compute_cross_reference_segment(src_geom, src_slice_idx, dst_geom, idx)
+        if seg is None:
+            continue
+
+        (u0, v0), (u1, v1) = seg
+        u0c = max(0.0, min(1.0, float(u0)))
+        v0c = max(0.0, min(1.0, float(v0)))
+        u1c = max(0.0, min(1.0, float(u1)))
+        v1c = max(0.0, min(1.0, float(v1)))
+        seg_len = float(((u1c - u0c) ** 2 + (v1c - v0c) ** 2) ** 0.5)
+        if seg_len < 0.05:
+            continue
+
+        dst_center = (
+            p2
+            + r2 * (float(shape2[1]) * float(spacing2[1]) * 0.5)
+            + c2 * (float(shape2[0]) * float(spacing2[0]) * 0.5)
+        )
+        um, vm = 0.5 * (u0c + u1c), 0.5 * (v0c + v1c)
+        mid_3d = (
+            src_origin
+            + r1 * (um * float(shape1[1]) * float(spacing1[1]))
+            + c1 * (vm * float(shape1[0]) * float(spacing1[0]))
+        )
+        line_to_center_mm = float(np.linalg.norm(mid_3d - dst_center))
+        mid_penalty_mm = abs(idx - dst_mid) * 0.25
+        key = (round(line_to_center_mm + mid_penalty_mm, 4), -seg_len, abs(idx - dst_mid))
+        if best_key is None or key < best_key:
+            best_key = key
+            best_idx = idx
+
+    return best_idx if best_idx is not None else fallback_idx
+
+def compute_cross_reference_segment(
+    src_geom: dict,
+    src_slice_idx: int,
+    dst_geom: dict,
+    dst_slice_idx: int,
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """
+    Computes the line segment ((u0, v0), (u1, v1)) in normalized [0..1] image coordinates
+    on src_slice_idx of src_geom where the plane of dst_slice_idx of dst_geom intersects it.
+    Returns None if planes are parallel, geometry is missing, or intersection is outside FOV.
+    """
+    if not src_geom or not dst_geom:
+        return None
+    if not src_geom.get("orientation_cosines") or not dst_geom.get("orientation_cosines"):
+        return None
+
+    src_origins = src_geom.get("slice_origins_mm") or []
+    dst_origins = dst_geom.get("slice_origins_mm") or []
+    src_pos_list = src_geom.get("slice_positions_mm") or []
+    dst_pos_list = dst_geom.get("slice_positions_mm") or []
+
+    if src_origins and 0 <= src_slice_idx < len(src_origins):
+        p1 = np.array(src_origins[src_slice_idx], dtype=np.float64)
+        origin = p1
+    elif 0 <= src_slice_idx < len(src_pos_list) and src_geom.get("origin_mm"):
+        n1_tmp = np.array(src_geom["normal"], dtype=np.float64)
+        origin = np.array(src_geom["origin_mm"], dtype=np.float64)
+        p1 = n1_tmp * float(src_pos_list[src_slice_idx])
+    else:
+        return None
+
+    if dst_origins and 0 <= dst_slice_idx < len(dst_origins):
+        p2 = np.array(dst_origins[dst_slice_idx], dtype=np.float64)
+    elif 0 <= dst_slice_idx < len(dst_pos_list) and dst_geom.get("normal"):
+        n2_tmp = np.array(dst_geom["normal"], dtype=np.float64)
+        p2 = n2_tmp * float(dst_pos_list[dst_slice_idx])
+    else:
+        return None
+
+    r1 = np.array(src_geom["orientation_cosines"][:3], dtype=np.float64)
+    c1 = np.array(src_geom["orientation_cosines"][3:6], dtype=np.float64)
+    n1 = np.cross(r1, c1)
+    n1_len = float(np.linalg.norm(n1))
+    if n1_len < 1e-9:
+        return None
+    n1 /= n1_len
+
+    r2 = np.array(dst_geom["orientation_cosines"][:3], dtype=np.float64)
+    c2 = np.array(dst_geom["orientation_cosines"][3:6], dtype=np.float64)
+    n2 = np.cross(r2, c2)
+    n2_len = float(np.linalg.norm(n2))
+    if n2_len < 1e-9:
+        return None
+    n2 /= n2_len
+
+    direction = np.cross(n1, n2)
+    dir_norm = float(np.linalg.norm(direction))
+    if dir_norm < 1e-6:
+        return None  # Parallel planes
+
+    a_mat = np.vstack([n1, n2, direction])
+    b_vec = np.array([float(np.dot(n1, p1)), float(np.dot(n2, p2)), 0.0], dtype=np.float64)
+    try:
+        p0 = np.linalg.solve(a_mat, b_vec)
+    except np.linalg.LinAlgError:
+        return None
+
+    matrix_shape = src_geom.get("matrix_shape")
+    spacing = src_geom.get("pixel_spacing_mm")
+    if not matrix_shape or len(matrix_shape) < 2 or not spacing or len(spacing) < 2:
+        return None
+    rows, cols = int(matrix_shape[0]), int(matrix_shape[1])
+    if rows <= 0 or cols <= 0 or spacing[0] <= 0 or spacing[1] <= 0:
+        return None
+
+    width_mm = cols * float(spacing[1])
+    height_mm = rows * float(spacing[0])
+
+    u0 = float(np.dot(p0 - origin, r1) / width_mm)
+    v0 = float(np.dot(p0 - origin, c1) / height_mm)
+    du = float(np.dot(direction, r1) / width_mm)
+    dv = float(np.dot(direction, c1) / height_mm)
+
+    # Liang-Barsky clipping to [0, 1] x [0, 1]
+    t0, t1 = -1e9, 1e9
+    for p_k, q_k in [(-du, u0), (du, 1.0 - u0), (-dv, v0), (dv, 1.0 - v0)]:
+        if abs(p_k) < 1e-9:
+            if q_k < 0:
+                return None
+        else:
+            r_k = q_k / p_k
+            if p_k < 0:
+                t0 = max(t0, r_k)
+            else:
+                t1 = min(t1, r_k)
+    if t0 > t1:
+        return None
+
+    return (
+        (round(u0 + t0 * du, 4), round(v0 + t0 * dv, 4)),
+        (round(u0 + t1 * du, 4), round(v0 + t1 * dv, 4)),
+    )
+
+
 def build_triplet_image(
     uint8_list: list[np.ndarray],
     target_idx: int,
     step: int,
     tile_size: int = 512,
     font=None,
+    target_overlays: list[dict] | None = None,
 ) -> Image.Image:
-    """Builds a horizontal [PREV | TARGET | NEXT] triplet from 8-bit series frames."""
+    """
+    Builds a horizontal [PREV | TARGET | NEXT] triplet from 8-bit series frames.
+    Optional target_overlays: list of {"p0": (u0, v0), "p1": (u1, v1), "label": str}
+    drawn exclusively on the CENTER TARGET panel without altering canvas dimensions.
+    """
     total = len(uint8_list)
     idx_prev = max(0, target_idx - step)
     idx_curr = max(0, min(total - 1, target_idx))
@@ -233,6 +445,7 @@ def build_triplet_image(
     canvas = Image.new("L", (canvas_w, canvas_h), color=0)
     draw = ImageDraw.Draw(canvas)
     active_font = font or get_font(20)
+    label_font = get_font(13)
 
     for i, (idx, label) in enumerate(zip(indices, labels)):
         x_offset = i * (tile_size + divider_px)
@@ -241,6 +454,23 @@ def build_triplet_image(
             Image.Resampling.LANCZOS,
         )
         canvas.paste(tile, (x_offset, header_px))
+
+        if i == 1 and target_overlays:
+            for ov in target_overlays:
+                (u0, v0), (u1, v1) = ov["p0"], ov["p1"]
+                x0 = x_offset + max(0.0, min(1.0, float(u0))) * (tile_size - 1)
+                y0 = header_px + max(0.0, min(1.0, float(v0))) * (tile_size - 1)
+                x1 = x_offset + max(0.0, min(1.0, float(u1))) * (tile_size - 1)
+                y1 = header_px + max(0.0, min(1.0, float(v1))) * (tile_size - 1)
+                draw.line([(x0, y0), (x1, y1)], fill=0, width=3)
+                draw.line([(x0, y0), (x1, y1)], fill=235, width=1)
+                ov_label = ov.get("label", "")
+                if ov_label:
+                    # Place label inside panel with safe padding from all 4 edges
+                    lx = min(x_offset + tile_size - 78, max(x_offset + 6, int(x0 + 6)))
+                    ly = min(header_px + tile_size - 24, max(header_px + 6, int(y0 + 4)))
+                    draw.text((lx + 1, ly + 1), ov_label, fill=0, font=label_font)
+                    draw.text((lx, ly), ov_label, fill=255, font=label_font)
 
         header_bg = 65 if i == 1 else 25
         draw.rectangle(
@@ -261,6 +491,7 @@ def build_triplet_image(
 
 def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = False) -> None:
     is_anonymized = bool(anonymize or config.get("anonymize", False))
+    enable_xref = bool(config.get("cross_reference_lines", True))
     workspace_dir = os.path.join(study_dir, config["workspace_dir"])
     output_dir = os.path.join(workspace_dir, "renders")
     reports_dir = os.path.join(workspace_dir, "reports")
@@ -276,6 +507,8 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
 
     series_items = defaultdict(list)
     study_info = {
+        "schema_version": 2,
+        "cross_reference_enabled": enable_xref,
         "anonymized": is_anonymized,
         "study_folder": "ANONYMIZED_STUDY" if is_anonymized else os.path.basename(study_dir),
         "parent_folder": "" if is_anonymized else os.path.basename(os.path.dirname(study_dir)),
@@ -359,6 +592,7 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
     triplet_font = get_font(20)
     tile_size = int(config.get("triplet_tile_size", 512))
 
+    prepared_series = {}
     for (uid, series_folder, description), items in sorted(series_items.items()):
         items.sort(key=lambda pair: pair[0])
         frames = []
@@ -368,6 +602,10 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
         te_ms = None
         detected_plane = "Unknown"
         detected_sequence = "Unknown"
+        orientation_cosines = None
+        normal = None
+        slice_origins_mm = []
+        slice_positions_mm = []
 
         for _, path in items:
             dataset = pydicom.dcmread(path, force=True)
@@ -397,6 +635,14 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
                     te_ms = round(float(dataset.EchoTime), 1)
                 except Exception:
                     pass
+
+            geom = _compute_slice_geometry(dataset)
+            if geom is not None:
+                if orientation_cosines is None:
+                    orientation_cosines = geom["orientation_cosines"]
+                    normal = geom["normal"]
+                slice_origins_mm.append(geom["origin_mm"])
+                slice_positions_mm.append(geom["slice_pos_mm"])
 
             pixels = np.asarray(dataset.pixel_array, dtype=np.float32)
             slope = float(getattr(dataset, "RescaleSlope", 1.0))
@@ -440,10 +686,7 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
         draw = ImageDraw.Draw(grid)
 
         for index, uint8_frame in enumerate(uint8_list):
-            slice_path = os.path.join(
-                series_dir,
-                f"f{index + 1:03d}.png",
-            )
+            slice_path = os.path.join(series_dir, f"f{index + 1:03d}.png")
             Image.fromarray(uint8_frame).save(slice_path, format="PNG")
 
             tile = Image.fromarray(uint8_frame).resize(
@@ -460,6 +703,7 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
         grid_path = os.path.join(output_dir, f"grid_{series_name}.png")
         grid.convert("RGB").save(grid_path, format="PNG")
 
+        height, width = uint8_list[0].shape
         count = len(uint8_list)
         margin = int(config.get("edge_margin_slices", 2))
         depths = config.get(
@@ -477,25 +721,22 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
                 for depth in depths
             }
         )
-
         step = max(1, round(count * 0.05))
-        recommended_triplets = []
 
-        for one_based_idx in recommended_indices:
-            zero_based_idx = one_based_idx - 1
-            triplet_filename = f"triplet_f{one_based_idx:03d}.png"
-            triplet_path = os.path.join(series_dir, triplet_filename)
-            triplet_img = build_triplet_image(
-                uint8_list=uint8_list,
-                target_idx=zero_based_idx,
-                step=step,
-                tile_size=tile_size,
-                font=triplet_font,
-            )
-            triplet_img.save(triplet_path, format="PNG")
-            recommended_triplets.append(triplet_filename)
+        geometry = {
+            "orientation_cosines": orientation_cosines,
+            "normal": normal,
+            "origin_mm": slice_origins_mm[0] if slice_origins_mm else None,
+            "slice_origins_mm": slice_origins_mm,
+            "slice_positions_mm": slice_positions_mm,
+            "pixel_spacing_mm": pixel_spacing,
+            "slice_thickness_mm": slice_thickness,
+            "matrix_shape": [height, width],
+        }
 
-        study_info["series"][series_name] = {
+        prepared_series[series_name] = {
+            "series_dir": series_dir,
+            "uint8_list": uint8_list,
             "plane": detected_plane,
             "sequence": detected_sequence,
             "tr_ms": tr_ms,
@@ -504,15 +745,99 @@ def extract(study_dir: str, config: dict, force_reset: bool, anonymize: bool = F
             "triplet_step": step,
             "slice_thickness_mm": slice_thickness,
             "pixel_spacing_mm": pixel_spacing,
-            "recommended_slices": recommended_triplets,
+            "recommended_indices": recommended_indices,
+            "geometry": geometry,
         }
 
-        height, width = uint8_list[0].shape
+    for series_name, data in prepared_series.items():
+        recommended_triplets = []
+        cross_references = {}
+        src_geom = data["geometry"]
+        src_plane = data["plane"]
+
+        for one_based_idx in data["recommended_indices"]:
+            zero_based_idx = one_based_idx - 1
+            triplet_filename = f"triplet_f{one_based_idx:03d}.png"
+            triplet_path = os.path.join(data["series_dir"], triplet_filename)
+
+            overlays = []
+            anchors = []
+            if enable_xref:
+                for dst_name, dst_data in prepared_series.items():
+                    if dst_name == series_name:
+                        continue
+                    dst_plane = dst_data["plane"]
+                    dst_count = dst_data["total_slices"]
+                    ref_idx = find_nearest_intersecting_slice(
+                        src_geom=src_geom,
+                        src_slice_idx=zero_based_idx,
+                        dst_geom=dst_data["geometry"],
+                    )
+                    if ref_idx is None:
+                        ref_idx = dst_count // 2
+                    seg = compute_cross_reference_segment(
+                        src_geom=src_geom,
+                        src_slice_idx=zero_based_idx,
+                        dst_geom=dst_data["geometry"],
+                        dst_slice_idx=ref_idx,
+                    )
+                    if seg is not None:
+                        (u0, v0), (u1, v1) = seg
+                        p0 = (max(0.0, min(1.0, float(u0))), max(0.0, min(1.0, float(v0))))
+                        p1 = (max(0.0, min(1.0, float(u1))), max(0.0, min(1.0, float(v1))))
+                        chord = float(((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2) ** 0.5)
+                        short_plane = dst_plane.replace("Oblique ", "Obl-")[:3].upper()
+                        label = f"{short_plane} f{ref_idx + 1:02d}"
+                        overlays.append({"p0": p0, "p1": p1, "label": label})
+                        anchors.append(
+                            {
+                                "target_series": dst_name,
+                                "target_plane": dst_plane,
+                                "ref_slice": f"f{ref_idx + 1:03d}",
+                                "approx_depth": round((ref_idx + 1) / dst_count, 2),
+                                "intersection_chord_norm": round(chord, 4),
+                            }
+                        )
+
+            triplet_img = build_triplet_image(
+                uint8_list=data["uint8_list"],
+                target_idx=zero_based_idx,
+                step=data["triplet_step"],
+                tile_size=tile_size,
+                font=triplet_font,
+                target_overlays=overlays if overlays else None,
+            )
+            triplet_img.save(triplet_path, format="PNG")
+            recommended_triplets.append(triplet_filename)
+            cross_references[triplet_filename] = anchors
+
+        study_info["series"][series_name] = {
+            "plane": data["plane"],
+            "sequence": data["sequence"],
+            "tr_ms": data["tr_ms"],
+            "te_ms": data["te_ms"],
+            "total_slices": data["total_slices"],
+            "triplet_step": data["triplet_step"],
+            "slice_thickness_mm": data["slice_thickness_mm"],
+            "pixel_spacing_mm": data["pixel_spacing_mm"],
+            "recommended_slices": recommended_triplets,
+            "geometry": {
+                "orientation_cosines": src_geom["orientation_cosines"],
+                "normal": src_geom["normal"],
+                "origin_mm": src_geom["origin_mm"],
+                "slice_positions_mm": src_geom["slice_positions_mm"],
+                "pixel_spacing_mm": src_geom["pixel_spacing_mm"],
+                "slice_thickness_mm": src_geom["slice_thickness_mm"],
+                "matrix_shape": src_geom["matrix_shape"],
+            },
+            "cross_references": cross_references,
+        }
+
+        h, w = data["geometry"]["matrix_shape"]
         print(
-            f"[OK] {series_name} [{detected_plane} | {detected_sequence}]: "
-            f"{count} slices ({width}x{height} px, step={step}) "
-            f"| triplets ({len(recommended_triplets)}): "
-            f"{recommended_triplets}"
+            f"[OK] {series_name} [{src_plane} | {data['sequence']}]: "
+            f"{data['total_slices']} slices ({w}x{h} px, step={data['triplet_step']}) "
+            f"| triplets ({len(recommended_triplets)}): {recommended_triplets}"
         )
 
     with open(meta_path, "w", encoding="utf-8") as meta_file:

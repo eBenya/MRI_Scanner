@@ -156,6 +156,70 @@ def test_build_triplet_image_dimensions():
     assert img.size == (1544, 546)
 
 
+def test_build_triplet_image_overlay_only_on_target():
+    frames = [np.full((64, 64), 120, dtype=np.uint8) for _ in range(5)]
+    base_img = dicom.build_triplet_image(frames, target_idx=2, step=1, tile_size=128)
+    ov_img = dicom.build_triplet_image(
+        frames,
+        target_idx=2,
+        step=1,
+        tile_size=128,
+        target_overlays=[{"p0": (0.5, 0.0), "p1": (0.5, 1.0), "label": "SAG f03"}],
+    )
+    assert ov_img.size == base_img.size
+    a = np.asarray(base_img)
+    b = np.asarray(ov_img)
+    header_px = 34
+    div = 4
+    # PREV panel unchanged
+    assert np.array_equal(a[header_px:, :128], b[header_px:, :128])
+    # NEXT panel unchanged
+    assert np.array_equal(a[header_px:, 128 * 2 + div * 2 :], b[header_px:, 128 * 2 + div * 2 :])
+    # TARGET panel changed
+    assert not np.array_equal(a[header_px:, 128 + div : 128 * 2 + div], b[header_px:, 128 + div : 128 * 2 + div])
+
+
+def test_compute_cross_reference_segment_orthogonal():
+    axial = {
+        "orientation_cosines": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "normal": [0.0, 0.0, 1.0],
+        "origin_mm": [0.0, 0.0, 0.0],
+        "slice_origins_mm": [[0.0, 0.0, 10.0]],
+        "slice_positions_mm": [10.0],
+        "pixel_spacing_mm": [1.0, 1.0],
+        "matrix_shape": [100, 100],
+    }
+    sagittal = {
+        "orientation_cosines": [0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
+        "normal": [-1.0, 0.0, 0.0],
+        "origin_mm": [50.0, 0.0, 0.0],
+        "slice_origins_mm": [[50.0, 0.0, 100.0]],
+        "slice_positions_mm": [-50.0],
+        "pixel_spacing_mm": [1.0, 1.0],
+        "matrix_shape": [100, 100],
+    }
+    seg = dicom.compute_cross_reference_segment(axial, 0, sagittal, 0)
+    assert seg is not None
+    (u0, v0), (u1, v1) = seg
+    assert 0.0 <= u0 <= 1.0 and 0.0 <= v0 <= 1.0
+    assert 0.0 <= u1 <= 1.0 and 0.0 <= v1 <= 1.0
+    assert abs(u0 - 0.5) < 1e-3 and abs(u1 - 0.5) < 1e-3
+
+
+def test_compute_cross_reference_segment_parallel_and_missing():
+    axial = {
+        "orientation_cosines": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "normal": [0.0, 0.0, 1.0],
+        "origin_mm": [0.0, 0.0, 0.0],
+        "slice_origins_mm": [[0.0, 0.0, 0.0]],
+        "slice_positions_mm": [0.0],
+        "pixel_spacing_mm": [1.0, 1.0],
+        "matrix_shape": [100, 100],
+    }
+    assert dicom.compute_cross_reference_segment(axial, 0, axial, 0) is None
+    assert dicom.compute_cross_reference_segment({}, 0, axial, 0) is None
+
+
 def test_strip_phi_from_dataset():
     ds = Dataset()
     ds.PatientName = "Petrov^Petr"
@@ -229,6 +293,8 @@ def test_extract_filters_scout_and_creates_meta(tmp_path: Path):
     assert s_info["sequence"] == "PD-FS"
     assert s_info["total_slices"] == 12
     assert len(s_info["recommended_slices"]) == 3
+    assert "geometry" in s_info
+    assert "cross_references" in s_info
 
 
 def test_extract_anonymize_strips_folder_context(tmp_path: Path):
