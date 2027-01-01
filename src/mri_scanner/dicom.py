@@ -15,14 +15,16 @@ DEFAULT_CONFIG = {
     "workspace_dir": "_agent_workspace",
     "slice_depths": [0.20, 0.35, 0.50, 0.65, 0.80],
     "edge_margin_slices": 2,
+    "triplet_tile_size": 512,
 }
 
 
-def get_font(size: int = 28):
+def get_font(size: int = 24):
     paths = (
         r"C:\Windows\Fonts\arialbd.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     )
     for path in paths:
         if os.path.exists(path):
@@ -30,11 +32,82 @@ def get_font(size: int = 28):
     return ImageFont.load_default()
 
 
-def to_u8(array, low: float, high: float):
+def to_u8(array: np.ndarray, low: float, high: float) -> np.ndarray:
     if high <= low:
         high = low + 1.0
     scaled = (array.astype(np.float32) - low) / (high - low) * 255.0
     return np.clip(scaled, 0, 255).astype(np.uint8)
+
+
+def _spatial_sort_key(dataset: pydicom.Dataset, fallback_instance: int) -> tuple:
+    """Computes ImagePositionPatient projection onto slice normal for accurate 3D sorting."""
+    pos = getattr(dataset, "ImagePositionPatient", None)
+    orient = getattr(dataset, "ImageOrientationPatient", None)
+    if pos is not None and orient is not None and len(pos) >= 3 and len(orient) >= 6:
+        try:
+            row_cos = np.array([float(orient[0]), float(orient[1]), float(orient[2])])
+            col_cos = np.array([float(orient[3]), float(orient[4]), float(orient[5])])
+            normal = np.cross(row_cos, col_cos)
+            position = np.array([float(pos[0]), float(pos[1]), float(pos[2])])
+            slice_location = float(np.dot(position, normal))
+            return (0, round(slice_location, 4), fallback_instance)
+        except Exception:
+            pass
+    return (1, 0.0, fallback_instance)
+
+
+def build_triplet_image(
+    uint8_list: list[np.ndarray],
+    target_idx: int,
+    step: int,
+    tile_size: int = 512,
+    font=None,
+) -> Image.Image:
+    """Builds a horizontal [PREV | TARGET | NEXT] triplet from 8-bit series frames."""
+    total = len(uint8_list)
+    idx_prev = max(0, target_idx - step)
+    idx_curr = max(0, min(total - 1, target_idx))
+    idx_next = min(total - 1, target_idx + step)
+
+    indices = [idx_prev, idx_curr, idx_next]
+    labels = [
+        f"PREV: f{idx_prev + 1:03d} ({idx_prev + 1}/{total})",
+        f"TARGET: f{idx_curr + 1:03d} ({idx_curr + 1}/{total})",
+        f"NEXT: f{idx_next + 1:03d} ({idx_next + 1}/{total})",
+    ]
+
+    divider_px = 4
+    header_px = 34
+    canvas_w = tile_size * 3 + divider_px * 2
+    canvas_h = tile_size + header_px
+
+    canvas = Image.new("L", (canvas_w, canvas_h), color=0)
+    draw = ImageDraw.Draw(canvas)
+    active_font = font or get_font(20)
+
+    for i, (idx, label) in enumerate(zip(indices, labels)):
+        x_offset = i * (tile_size + divider_px)
+        tile = Image.fromarray(uint8_list[idx]).resize(
+            (tile_size, tile_size),
+            Image.Resampling.LANCZOS,
+        )
+        canvas.paste(tile, (x_offset, header_px))
+
+        header_bg = 65 if i == 1 else 25
+        draw.rectangle(
+            [x_offset, 0, x_offset + tile_size - 1, header_px - 1],
+            fill=header_bg,
+        )
+        draw.text((x_offset + 10, 6), label, fill=255, font=active_font)
+
+        if i < 2:
+            div_x = x_offset + tile_size
+            draw.rectangle(
+                [div_x, 0, div_x + divider_px - 1, canvas_h - 1],
+                fill=220,
+            )
+
+    return canvas
 
 
 def extract(study_dir: str, config: dict, force_reset: bool) -> None:
@@ -118,18 +191,36 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
                 )
                 series_folder = os.path.basename(os.path.dirname(path))
                 instance = int(getattr(dataset, "InstanceNumber", 0))
+                sort_key = _spatial_sort_key(dataset, instance)
                 series_items[(uid, series_folder, description)].append(
-                    (instance, path)
+                    (sort_key, path)
                 )
             except Exception:
                 continue
 
-    font = get_font(28)
+    grid_font = get_font(28)
+    triplet_font = get_font(20)
+    tile_size = int(config.get("triplet_tile_size", 512))
+
     for (uid, series_folder, description), items in sorted(series_items.items()):
         items.sort(key=lambda pair: pair[0])
         frames = []
+        slice_thickness = None
+        pixel_spacing = None
+
         for _, path in items:
             dataset = pydicom.dcmread(path, force=True)
+            if slice_thickness is None and hasattr(dataset, "SliceThickness"):
+                try:
+                    slice_thickness = float(dataset.SliceThickness)
+                except Exception:
+                    pass
+            if pixel_spacing is None and hasattr(dataset, "PixelSpacing"):
+                try:
+                    pixel_spacing = [round(float(v), 3) for v in dataset.PixelSpacing[:2]]
+                except Exception:
+                    pass
+
             pixels = np.asarray(dataset.pixel_array, dtype=np.float32)
             slope = float(getattr(dataset, "RescaleSlope", 1.0))
             intercept = float(getattr(dataset, "RescaleIntercept", 0.0))
@@ -180,14 +271,14 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
 
             tile = Image.fromarray(uint8_frame).resize(
                 (cell, cell),
-                Image.LANCZOS,
+                Image.Resampling.LANCZOS,
             )
             row, column = divmod(index, columns)
             x, y = column * cell, row * cell
             grid.paste(tile, (x, y))
             label = f"f{index + 1:02d}"
-            draw.text((x + 7, y + 5), label, fill=0, font=font)
-            draw.text((x + 6, y + 4), label, fill=255, font=font)
+            draw.text((x + 7, y + 5), label, fill=0, font=grid_font)
+            draw.text((x + 6, y + 4), label, fill=255, font=grid_font)
 
         grid_path = os.path.join(output_dir, f"grid_{series_name}.png")
         grid.convert("RGB").save(grid_path, format="PNG")
@@ -209,19 +300,37 @@ def extract(study_dir: str, config: dict, force_reset: bool) -> None:
                 for depth in depths
             }
         )
-        recommended_files = [
-            f"f{index:03d}.png" for index in recommended_indices
-        ]
+
+        step = max(1, round(count * 0.05))
+        recommended_triplets = []
+
+        for one_based_idx in recommended_indices:
+            zero_based_idx = one_based_idx - 1
+            triplet_filename = f"triplet_f{one_based_idx:03d}.png"
+            triplet_path = os.path.join(series_dir, triplet_filename)
+            triplet_img = build_triplet_image(
+                uint8_list=uint8_list,
+                target_idx=zero_based_idx,
+                step=step,
+                tile_size=tile_size,
+                font=triplet_font,
+            )
+            triplet_img.save(triplet_path, format="PNG")
+            recommended_triplets.append(triplet_filename)
+
         study_info["series"][series_name] = {
             "total_slices": count,
-            "recommended_slices": recommended_files,
+            "triplet_step": step,
+            "slice_thickness_mm": slice_thickness,
+            "pixel_spacing_mm": pixel_spacing,
+            "recommended_slices": recommended_triplets,
         }
 
         height, width = uint8_list[0].shape
         print(
-            f"[OK] {series_name}: {count} slices ({width}x{height} px) "
-            f"| recommended ({len(recommended_files)}): "
-            f"{recommended_files}"
+            f"[OK] {series_name}: {count} slices ({width}x{height} px, step={step}) "
+            f"| triplets ({len(recommended_triplets)}): "
+            f"{recommended_triplets}"
         )
 
     with open(meta_path, "w", encoding="utf-8") as meta_file:

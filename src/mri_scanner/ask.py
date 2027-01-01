@@ -49,16 +49,19 @@ def resolve_slice_path(raw_path: str, config: dict, prompt: str) -> str | None:
     if base.lower().startswith("grid_"):
         print(
             f"[ERROR] Contact sheets ({base}) are FORBIDDEN. "
-            "Pass individual fXXX.png slice paths inside the series subfolder!"
+            "Pass individual fXXX.png or triplet_fXXX.png slice paths inside the series subfolder!"
         )
         raise SystemExit(1)
 
-    match = re.match(r"^f(\d+)\.png$", base, re.IGNORECASE)
+    match = re.match(r"^(triplet_)?f(\d+)\.png$", base, re.IGNORECASE)
     candidates = [base]
     if match:
-        number = int(match.group(1))
-        candidates.append(f"f{number:03d}.png")
-        candidates.append(f"f{number:02d}.png")
+        prefix = match.group(1) or ""
+        number = int(match.group(2))
+        candidates.append(f"{prefix}f{number:03d}.png")
+        candidates.append(f"{prefix}f{number:02d}.png")
+        if not prefix:
+            candidates.append(f"triplet_f{number:03d}.png")
 
     for candidate in candidates:
         direct = (
@@ -90,23 +93,25 @@ def resolve_slice_path(raw_path: str, config: dict, prompt: str) -> str | None:
 def build_system_prompt(study_context: str) -> str:
     return (
         f"You are a radiology AI assistant. {study_context}"
-        "Inspect the SINGLE attached full-resolution MRI slice carefully and describe ONLY structures actually visible on THIS exact frame: "
+        "You are inspecting a 3-panel sequential MRI strip: LEFT = previous slice (N-step), CENTER = TARGET slice (N), RIGHT = next slice (N+step). "
+        "Use the LEFT and RIGHT adjacent slices to verify 3D continuity (e.g., distinguishing tubular vessels/tendons from focal lesions, bone islands, or tears), "
+        "while anchoring your findings strictly to the CENTER TARGET slice: "
         "1) key anatomical structures for this scanned body region (ligaments, tendons, fibrocartilage/menisci, discs/canal, or parenchyma); "
         "2) articular cartilage and joint surfaces if visible on this slice; "
         "3) bone marrow and osseous structures (check for focal sclerotic lesions, bone islands, cysts, marrow edema, or fractures); "
         "4) joint fluid/effusion and surrounding soft tissues. "
         "STRICT ANTI-HALLUCINATION RULES: "
         "- Stay strictly within the verified anatomical region from DICOM metadata (never misidentify an axial knee slice as foot/ankle, hip, or spine). "
-        "- Do NOT list structures that are out-of-plane or not visible on this specific slice. "
-        "- Do NOT overcall a meniscal or ligament tear unless a clear fluid-intensity linear defect extends unambiguously to the articular surface (tangential/peripheral signal variation is normal). "
+        "- Do NOT list structures that are out-of-plane or not visible on this specific strip. "
+        "- Do NOT overcall a meniscal or ligament tear unless a clear fluid-intensity linear defect extends unambiguously to the articular surface across adjacent slices. "
         "- Respect MRI signal physics: T1-WI without 'fs'/'stir' in the series name is NOT fat-suppressed (bright marrow on T1 is normal yellow fat; edema/sclerosis on T1 is dark/hypointense). "
-        "- Cite the exact slice filename. Never output code."
+        "- Cite the exact target slice filename. Never output code."
     )
 
 
 def run(cli_args: list[str], config: dict) -> None:
     if len(cli_args) < 1:
-        print('Usage: python ask_medgemma.py "<prompt_or_@file>" [img1.png]')
+        print('Usage: python ask_medgemma.py "<prompt_or_@file>" [triplet_f005.png]')
         raise SystemExit(1)
 
     reports_dir = os.path.join(config["workspace_dir"], "reports")
@@ -122,7 +127,7 @@ def run(cli_args: list[str], config: dict) -> None:
         print(
             f"[ERROR] Too many images in one call "
             f"(max {config['max_images_per_call']}). "
-            "Pass 1 slice per call for maximum accuracy."
+            "Pass 1 triplet/slice per call for maximum accuracy."
         )
         raise SystemExit(1)
 
@@ -142,7 +147,7 @@ def run(cli_args: list[str], config: dict) -> None:
             ]
             print(
                 f"[ERROR] File not found: {raw_path}. "
-                "Use exact 3-digit filename f001.png..f030.png inside one of: "
+                "Use exact filename triplet_f005.png or f005.png inside one of: "
                 f"{available}"
             )
             raise SystemExit(1)
@@ -185,7 +190,7 @@ def run(cli_args: list[str], config: dict) -> None:
 
             if not os.path.exists(raw_findings_path):
                 consensus_instruction = (
-                    "Act as a senior radiologist. Cross-check these single-slice MRI findings across all series and synthesize a unified conclusion. "
+                    "Act as a senior radiologist. Cross-check these MRI triplet findings across all series and synthesize a unified conclusion. "
                     "Distinguish genuine pathology (confirmed across orthogonal planes or multiple slices, correlated between fluid-sensitive PD-FS/T2 and T1-WI sequences) "
                     "from isolated single-slice artifacts or normal anatomical variants. Ignore any isolated claim not supported across planes. "
                     "Write the final structured report in Russian.\n\n"
